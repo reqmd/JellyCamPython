@@ -17,8 +17,10 @@ import numpy as np
 import yaml
 from rknnlite.api import RKNNLite
 
+from data_paths import dataset_dir
+
 # ---------------------------------------------------------------- настройки
-TEST_DIR = 'linux/data/data_for_nn/test'   # папка с подпапками-классами
+TEST_DIR = dataset_dir("test")   # папка с подпапками-классами
 N_SAMPLES = 12                             # 0 или None -> вся папка
 SEED = 0
 CONFIG_PATH = 'models.yaml'

@@ -7,6 +7,8 @@ import numpy as np
 import yaml
 from rknn.api import RKNN
 
+from data_paths import dataset_dir
+
 CONFIG_PATH = 'models.yaml'
 DATASET_TXT = 'dataset.txt'
 CALIB_DIR = 'calib'
@@ -161,7 +163,7 @@ def convert_to_rknn(config_path: str = CONFIG_PATH,
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description='INT8-калибровка и конвертация ONNX в RKNN')
     parser.add_argument('--config', default=CONFIG_PATH)
-    parser.add_argument('--train-dir', default='linux/data/data_for_nn/train')
+    parser.add_argument('--train-dir', default=dataset_dir("train"))
     parser.add_argument('--dataset', default=None,
                         help='путь к txt-списку; по умолчанию зависит от размера')
     parser.add_argument('--calib-dir', default=None,

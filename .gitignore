@@ -9,7 +9,8 @@ whitebalance.py
 try.py
 /linux/data
 /linux/models/
-/linux/__pycache__
+/ml/data/
+/ml/models/
 /onnx
 /rknn
 models.yaml
@@ -21,8 +22,10 @@ check3_fuse_ops.onnx
 modbus_ethernet/background.npy
 /objects
 /calib
+/calib_*/
 /output
 dataset.txt
+/dataset_*.txt
 /snapshot
 preview.png
 preview_npu.png

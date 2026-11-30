@@ -418,7 +418,7 @@ def open_socket():
 
 def main():
     from . import logger
-    logger.start()          # всё напечатанное - ещё и в logs/<дата>.log
+    logger.start()          # всё напечатанное - ещё и в runs/logs/<дата>.log
 
     load_valves()          # если есть сохранённая конфигурация - поднимаем её
     capture.prepare()      # камера поднимается в фоне, до первого запроса

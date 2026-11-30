@@ -1,4 +1,4 @@
-"""Run beside line_camera.py, with the production server stopped."""
+"""Benchmarks for individual modules (./run.sh bench with the server stopped)."""
 import argparse
 import csv
 import platform
@@ -11,7 +11,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from server.paths import SNAPSHOT_DIR, existing_file
+from server.paths import SNAPSHOT_DIR, calibration_input, existing_file
 
 clock = time.perf_counter_ns
 
@@ -112,7 +112,7 @@ def replay(args):
     if args.image and args.image.parent == Path("."):
         args.image = existing_file(args.image, SNAPSHOT_DIR / args.image.name)
     if args.background == Path("background.npy"):
-        args.background = existing_file(args.background, lc.calibration_input(lc.BG_FILE))
+        args.background = existing_file(args.background, calibration_input(lc.BG_FILE))
     image = cv2.imread(str(args.image)) if args.image else None
     if args.image and image is None:
         raise ValueError(f"Не удалось прочитать {args.image}")

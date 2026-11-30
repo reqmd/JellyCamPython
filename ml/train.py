@@ -14,6 +14,7 @@ from sklearn.metrics import f1_score as F1
 from torch.utils.data import Dataset, DataLoader
 from torchvision import transforms
 
+from data_paths import ROOT, dataset_dir
 from tiny_cnn import tiny_cnn_s
 
 SEED = 42
@@ -170,9 +171,9 @@ def main():
     if args.export_only and not args.weights:
         parser.error('--export-only требует --weights /path/to/model.pth')
 
-    train_data_path = 'linux/data/data_for_nn/train'
-    val_data_path = 'linux/data/data_for_nn/test'
-    model_path = 'linux/models'
+    train_data_path = dataset_dir("train")
+    val_data_path = dataset_dir("test")
+    model_path = ROOT / "ml" / "models"
     batch_size = 8
     config_out = args.config_out or (
         'models.yaml' if width == height == 32 else f'models_{width}x{height}.yaml'

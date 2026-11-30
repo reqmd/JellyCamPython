@@ -16,7 +16,7 @@
 #     sudo systemctl restart dsp      перезапуск (например, после правки кода)
 #     sudo systemctl stop dsp         остановить
 #     journalctl -u dsp -f            вывод сервера в реальном времени
-#     (а свой лог по-прежнему пишется в logs/<дата>.log)
+#     (а свой лог по-прежнему пишется в runs/logs/<дата>.log)
 
 set -euo pipefail
 

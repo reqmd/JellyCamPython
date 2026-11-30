@@ -7,9 +7,9 @@
   - развёртка: 2 мкс/дел на 20 МГц, 20 мкс/дел на 1 МГц
   - каналы: CS (пин 24), SCK (пин 23), MOSI (пин 19)
 
-Запуск:   python3 scope_test.py
-          python3 scope_test.py --speed 1000000
-          python3 scope_test.py --mode 3 --gap 0.002
+Запуск:   python3 -m tools.spitest
+          python3 -m tools.spitest --speed 1000000
+          python3 -m tools.spitest --mode 3 --gap 0.002
 """
 
 import argparse
