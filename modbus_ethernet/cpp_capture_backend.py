@@ -1,13 +1,14 @@
 """Linux KSJ capture into an independently owned array for every SDK call."""
 import ctypes as ct
-from pathlib import Path
 
 import numpy as np
+
+from server_paths import CPP_BUILD_DIR
 
 
 class NativeCapture:
     def __init__(self, sdk):
-        path = Path(__file__).resolve().parent / "cpp" / "libjelly_capture.so"
+        path = CPP_BUILD_DIR / "libjelly_capture.so"
         self.lib = ct.CDLL(str(path))
         self.capture_rgb = sdk.KSJ_CaptureRgbData
         self.read = self.lib.jelly_capture_rgb

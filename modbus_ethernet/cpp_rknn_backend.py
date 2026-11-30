@@ -5,13 +5,12 @@ from pathlib import Path
 
 import numpy as np
 
+from server_paths import CPP_BUILD_DIR
+
 
 class CppRKNN:
     def __init__(self, model, core, library=None):
-        path = Path(library) if library else Path(__file__).with_name("cpp") / "libjelly_rknn.so"
-        if library is None and not path.is_file():
-            # Позволяет проверить вырезание до пересборки прежней библиотеки.
-            path = Path(__file__).with_name("libjelly_rknn.so")
+        path = Path(library) if library else CPP_BUILD_DIR / "libjelly_rknn.so"
         if not path.is_file():
             raise RuntimeError(f"C++ NPU library not found: {path}")
         self.lib = C.CDLL(str(path))  # ctypes.CDLL releases the GIL during RKNN calls.

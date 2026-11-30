@@ -1,21 +1,26 @@
-# Шаг 1: C++ вырезание (Orange Pi 5, Ubuntu 24.04, aarch64)
+# C++ модули для Orange Pi
 
-Сервер пока запускается с `processing.cut_backend: "python"`. C++-вырезание
-использует те же порции снимков треков и возвращает те же BGR crop и времена
-первой строки. Если диагностика включена, применяется существующий Python путь.
-
-Перед сборкой поместите ранее скачанный заголовок RKNN в эту папку:
+Исходники собираются на Orange Pi. Для OpenCV нужны заголовки и файл
+`opencv4.pc` из `libopencv-dev`, для NPU — установленная `librknnrt.so`.
+Заголовок `rknn_api.h` уже есть в репозитории и должен соответствовать
+версии RKNN Runtime на плате.
 
 ```bash
 cd ~/JellyCamPython/modbus_ethernet
-mv rknn_api.h cpp/rknn_api.h
-sudo apt-get install pkg-config libopencv-dev
-make -C cpp
+sudo apt-get install build-essential pkg-config libopencv-dev
+make -C cpp -j2
 ```
 
-Файл `rknn_api.h` должен соответствовать используемому RKNN runtime.
-`make -C cpp` создаст `cpp/libjelly_rknn.so` и `cpp/libjelly_cut.so`; старый
-`libjelly_rknn.so` из корневой папки можно удалить после проверки запуска.
+Результат в `cpp/build/`: `libjelly_capture.so`, `libjelly_cut.so`,
+`libjelly_detection.so`, `libjelly_prepare.so`, `libjelly_rknn.so` и
+`libjelly_tracker.so`. Сервер загружает библиотеки из этой папки.
+Если RKNN Runtime установлен в другом месте, передайте
+`RKNN_RUNTIME=/полный/путь/librknnrt.so` при сборке.
+Отдельную библиотеку можно собрать командой, например
+`make -C cpp libjelly_cut.so`. Для чистой пересборки используйте
+`make -C cpp clean`, затем `make -C cpp -j2`.
+
+## Проверки
 
 Проверка сравнивает C++ и Python вырезание на одинаковых синтетических
 снимках и требует точного совпадения координат, площади и пикселей:

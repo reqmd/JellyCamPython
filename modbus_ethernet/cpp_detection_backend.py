@@ -1,12 +1,13 @@
 import ctypes as ct
-from pathlib import Path
 
 import numpy as np
+
+from server_paths import CPP_BUILD_DIR
 
 
 class NativeDetection:
     def __init__(self):
-        lib = ct.CDLL(str(Path(__file__).with_name("cpp") / "libjelly_detection.so"))
+        lib = ct.CDLL(str(CPP_BUILD_DIR / "libjelly_detection.so"))
         self.detect = lib.jelly_detect
         p, i = ct.c_void_p, ct.c_int
         self.detect.argtypes = [p, i, i, i, i, p, i, i, i, p, p, p, p]

@@ -1,10 +1,11 @@
 """C++ STREAM crop backend. Input snapshots stay owned by Python during the call."""
 
 import ctypes as C
-from pathlib import Path
 from time import perf_counter_ns
 
 import numpy as np
+
+from server_paths import CPP_BUILD_DIR
 
 
 class _Item(C.Structure):
@@ -23,7 +24,7 @@ class _Stats(C.Structure):
 
 class CppCut:
     def __init__(self, with_centroids=False, prepare_npu=False):
-        library = Path(__file__).with_name("cpp") / "libjelly_cut.so"
+        library = CPP_BUILD_DIR / "libjelly_cut.so"
         if not library.exists():
             raise RuntimeError(f"нет C++ библиотеки вырезания: {library}")
         self.lib = C.CDLL(str(library))

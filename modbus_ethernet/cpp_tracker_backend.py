@@ -1,8 +1,9 @@
 """C++ implementation of the STREAM row tracker, with the Python track contract."""
 import ctypes as C
-from pathlib import Path
 
 import numpy as np
+
+from server_paths import CPP_BUILD_DIR
 
 
 class _TrackInfo(C.Structure):
@@ -21,7 +22,7 @@ class _Stats(C.Structure):
 
 class CppTracker:
     def __init__(self, gap, link, min_run, max_rows, use_spatial_index=True):
-        library = Path(__file__).with_name('cpp') / 'libjelly_tracker.so'
+        library = CPP_BUILD_DIR / 'libjelly_tracker.so'
         self.lib = C.CDLL(str(library))
         self.lib.jelly_tracker_create.argtypes = [C.c_int] * 5 + [C.POINTER(C.c_void_p), C.c_void_p, C.c_size_t]
         self.lib.jelly_tracker_create.restype = C.c_int

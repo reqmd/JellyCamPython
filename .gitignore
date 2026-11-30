@@ -18,7 +18,6 @@ ribbon.png
 check0_base_optimize.onnx
 check2_correct_ops.onnx
 check3_fuse_ops.onnx
-modbus_ethernet/__pycache__
 modbus_ethernet/background.npy
 /objects
 /calib
@@ -42,3 +41,10 @@ modbus_ethernet/warmup/
 
 
 
+
+# Python and native build artifacts
+__pycache__/
+*.py[cod]
+/modbus_ethernet/cpp/build/
+/modbus_ethernet/cpp/libjelly_*.so
+/modbus_ethernet/libjelly_*.so

@@ -1,13 +1,14 @@
 """Native OpenCV resize/pad/BGR-to-RGB; output owned by NumPy."""
 import ctypes as C
-from pathlib import Path
 
 import numpy as np
+
+from server_paths import CPP_BUILD_DIR
 
 
 class CppPrepare:
     def __init__(self):
-        self.lib = C.CDLL(str(Path(__file__).with_name('cpp') / 'libjelly_prepare.so'))
+        self.lib = C.CDLL(str(CPP_BUILD_DIR / 'libjelly_prepare.so'))
         self.lib.jelly_prepare_rgb.argtypes = [C.c_void_p, C.c_int, C.c_int, C.c_size_t,
                                               C.c_void_p, C.c_int, C.c_int,C.c_void_p,C.c_size_t]
         self.lib.jelly_prepare_rgb.restype = C.c_int
