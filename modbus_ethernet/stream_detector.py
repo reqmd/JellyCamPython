@@ -4,6 +4,7 @@ Use make_stream_detector(ObjectDetector, globals()) in LineCamera._detector.
 Capture mode delegates to the original detector. Sorting uses full-resolution
 background subtraction, row runs, and local morphology on completed tracks.
 """
+import math
 from dataclasses import dataclass, field
 from time import monotonic_ns, perf_counter_ns, thread_time_ns
 
@@ -201,6 +202,18 @@ class _Tracker:
         return done
 
 
+def set_center_time(obj, center_row, row_time):
+    """Map a fractional component centroid using the actual adjacent row times."""
+    row = int(center_row)
+    fraction = center_row - row
+    stamp = row_time(row)
+    if stamp is not None and fraction:
+        after = row_time(row + 1)
+        stamp = None if after is None else stamp + fraction * (after - stamp)
+    obj['center_row'] = center_row
+    obj['t_center'] = stamp
+
+
 def make_stream_detector(base, cfg):
     """Return a subclass, using the calling module's actual configuration."""
     x0, x1 = int(cfg['X0']), int(cfg['X1'])
@@ -212,9 +225,11 @@ def make_stream_detector(base, cfg):
     cut_backend = str(cfg.get('CUT_BACKEND', 'python')).lower()
     if cut_backend not in ('python', 'cpp'):
         raise ValueError("processing.cut_backend: задайте python или cpp")
+    center_timing = bool(cfg.get('CENTER_VALVE_TIMING', False))
     if cut_backend == 'cpp':
         from cpp_cut_backend import CppCut
-        cpp_cut = CppCut()
+        cpp_cut = CppCut(with_centroids=center_timing,
+                         prepare_npu=bool(cfg.get('CUT_PREPARE_NPU', False)))
     else:
         cpp_cut = None
     col_step = int(cfg['COL_STEP'])
@@ -233,12 +248,24 @@ def make_stream_detector(base, cfg):
     detection_backend = cfg.get('DETECTION_BACKEND', 'python')
     if detection_backend not in ('python', 'cpp'):
         raise ValueError('processing.detection_backend: задайте python или cpp')
+    tracker_batch = bool(cfg.get('STREAM_TRACKER_BATCH', False))
     tracker_backend = str(cfg.get('TRACKER_BACKEND', 'python')).lower()
     if tracker_backend not in ('python', 'cpp'):
         raise ValueError('processing.tracker_backend: задайте python или cpp')
     stream_warn_ns = (int(cfg.get('STREAM_WARN_MS', 5.0) * 1e6)
                       if cfg.get('PIPELINE_TIMING', False) else 0)
     camera_rows_per_sec = float(cfg.get('ROWS_PER_SEC', 0))
+    max_assembly_ms = float(cfg.get('STREAM_MAX_ASSEMBLY_MS', 0))
+    if not math.isfinite(max_assembly_ms) or max_assembly_ms < 0:
+        raise ValueError('processing.max_track_assembly_ms: задайте конечное число >= 0')
+    assembly_limit_rows = None
+    if max_assembly_ms:
+        if not math.isfinite(camera_rows_per_sec) or camera_rows_per_sec <= 0:
+            raise ValueError('для лимита сбора нужна положительная частота строк')
+        # The first row has zero elapsed time. Include it in the span.
+        rows = max_assembly_ms * (camera_rows_per_sec / 1000)
+        if math.isfinite(rows):
+            assembly_limit_rows = math.floor(rows) + 1
     # OPEN + CLOSE have a finite spatial support. Give the mask a zero halo.
     halo = 2 * (open_k // 2 + close_k // 2)
 
@@ -253,8 +280,12 @@ def make_stream_detector(base, cfg):
             if tracker_backend == 'cpp':
                 from cpp_tracker_backend import CppTracker
                 tracker_type = CppTracker
-            self._tracker = tracker_type(gap, link, min_run,
-                                         self.buf_pieces * self.H - 2 * halo - self.H,
+            self._max_track_rows = self.buf_pieces * self.H - 2 * halo - self.H
+            self.stream_assembly_limit_rows = None
+            if assembly_limit_rows is not None and assembly_limit_rows <= self._max_track_rows:
+                self._max_track_rows = assembly_limit_rows
+                self.stream_assembly_limit_rows = assembly_limit_rows
+            self._tracker = tracker_type(gap, link, min_run, self._max_track_rows,
                                          use_spatial_index=tracker_index)
             self._stream_mode = False
             self._current_track = None
@@ -264,6 +295,7 @@ def make_stream_detector(base, cfg):
             self._stream_counts_lock = threading.Lock()
             self.stream_emitted = 0
             self.stream_invalid = 0
+            self.stream_assembly_skipped = 0
             self.stream_prefilter_area = 0
             self.stream_prefilter_edge = 0
             self.stream_resets = 0
@@ -306,17 +338,24 @@ def make_stream_detector(base, cfg):
             self._stream_mode = mode
             self._stream_bg_src = None
             if mode:
+                if tracker_backend == 'cpp':
+                    feed_mode = 'block' if tracker_batch and self.H <= 256 else 'row'
+                    print(f'  STREAM: TRACKER_FEED={feed_mode} | строк в блоке={self.H}', flush=True)
                 if capture_blocks:
                     from stream_mask_capture import MaskCapture
                     self._mask_capture = MaskCapture(
                         capture_dir, capture_blocks, x0=x0, x1=x1, gap=gap,
                         link=link, min_run=min_run,
-                        max_rows=self.buf_pieces*self.H-2*halo-self.H,
+                        max_rows=self._max_track_rows,
                         index=tracker_index)
                     print(f'  STREAM запись масок: до {capture_blocks} порций '
                           f'в {self._mask_capture.path}',flush=True)
                 print(f"  камера: STREAM tracking ON, GAP={gap}, "
                       f"LINK_X={link}, MIN_RUN={min_run}, DETECTION={detection_backend}, TRACKER={tracker_backend}, CUT={cut_backend}", flush=True)
+                if self.stream_assembly_limit_rows is not None:
+                    print(f"  STREAM: лимит сбора {max_assembly_ms:g} мс "
+                          f"({self._max_track_rows} строк при {camera_rows_per_sec:g} строк/с)",
+                          flush=True)
 
         def feed(self, piece, t_end=None, lag=0.0):
             mode = not self.frames_enabled
@@ -387,13 +426,20 @@ def make_stream_detector(base, cfg):
                       'проверьте фон на пустой ленте', flush=True)
 
             if tracker_backend == 'cpp':
-                # Preserve the original callback row: a completed track is
-                # handed to cut before the next row of the same camera block.
-                for i in range(hit.shape[0]):
-                    row_start_ns = perf_counter_ns()
-                    completed = self._tracker.feed(hit[i:i+1], base_row+i, x0, _Track)
-                    self.stream_track_ns += perf_counter_ns() - row_start_ns
+                # The native feed accepts up to 256 rows. History already
+                # contains the whole block, so both paths use the same pixels
+                # and row timestamps for each completed track.
+                if tracker_batch and 0 < len(hit) <= 256:
+                    feed_start_ns = perf_counter_ns()
+                    completed = self._tracker.feed(hit, base_row, x0, _Track)
+                    self.stream_track_ns += perf_counter_ns() - feed_start_ns
                     self._emit_tracks(completed)
+                else:
+                    for i in range(hit.shape[0]):
+                        row_start_ns = perf_counter_ns()
+                        completed = self._tracker.feed(hit[i:i+1], base_row+i, x0, _Track)
+                        self.stream_track_ns += perf_counter_ns() - row_start_ns
+                        self._emit_tracks(completed)
                 track_ns = perf_counter_ns() - track_t0
                 self.stream_track_max_ns = max(self.stream_track_max_ns, track_ns)
                 if stream_warn_ns and track_ns > stream_warn_ns:
@@ -469,11 +515,17 @@ def make_stream_detector(base, cfg):
         def _emit_tracks(self, completed):
             for track in completed:
                 self.stream_finished += 1
-                if track.invalid or track.last - track.lo + 1 < min_rows:
+                span = track.last - track.lo + 1
+                if track.invalid or span < min_rows:
+                    over_limit = (self.stream_assembly_limit_rows is not None
+                                  and span > self.stream_assembly_limit_rows)
                     with self._stream_counts_lock:
                         self.rejected += 1
                         self.stream_invalid += 1
-                    self._diag_track(track, 'too_long' if track.invalid else 'short')
+                        if over_limit:
+                            self.stream_assembly_skipped += 1
+                    reason = 'too_long' if track.invalid else 'short'
+                    self._diag_track(track, 'assembly_limit' if over_limit else reason)
                     continue
                 if track_prefilter:
                     # OPEN is anti-extensive. CLOSE with a symmetric flat
@@ -568,12 +620,19 @@ def make_stream_detector(base, cfg):
             track = snap['track']
             lo, hi = snap['lo'], snap['hi']
             left, right = max(x0, track.x0 - halo), min(x1, track.x1 + halo)
+            timings = snap['timings']
+            if center_timing:
+                def row_time(row):
+                    return timings[row-lo][0]
+
             if cpp_cut is not None and snap['diag_rec'] is None:
+                npu_size = snap.get('npu_size')
+                image_key = 'npu_input' if npu_size is not None else 'crop'
                 try:
                     items, at_edge, invalid, profile = cpp_cut.extract(
                         snap, left=left, right=right, halo=halo, x0=x0, x1=x1,
                         edge=edge, min_area=min_area, median_kernel=median_kernel,
-                        open_kernel=open_k, close_kernel=close_k)
+                        open_kernel=open_k, close_kernel=close_k, npu_size=npu_size)
                 except Exception as exc:
                     with self._stream_counts_lock:
                         self._cut_cpp_errors += 1
@@ -584,16 +643,20 @@ def make_stream_detector(base, cfg):
                 else:
                     metadata_start_ns = perf_counter_ns()
                     found = []
-                    for a, b, r0, r1, area, crop in items:
-                        t_front, lag = snap['timings'][r0-lo]
-                        t_last, _ = snap['timings'][r1-1-lo]
-                        found.append(dict(x0=a,x1=b,row0=r0,row1=r1,
-                                          area=area,crop=crop,t_front=t_front,
-                                          t_last=t_last,cam_lag_ms=lag,
-                                          track_id=track.ident,
-                                          track_row0=track.lo,
-                                          track_row1=track.last+1,
-                                          camera_rows_per_sec=camera_rows_per_sec))
+                    for a, b, r0, r1, area, image, *center in items:
+                        t_front, lag = timings[r0-lo]
+                        t_last, _ = timings[r1-1-lo]
+                        obj = dict(x0=a,x1=b,row0=r0,row1=r1,
+                                   area=area,t_front=t_front,
+                                   t_last=t_last,cam_lag_ms=lag,
+                                   track_id=track.ident,
+                                   track_row0=track.lo,
+                                   track_row1=track.last+1,
+                                   camera_rows_per_sec=camera_rows_per_sec)
+                        obj[image_key] = image
+                        if center_timing:
+                            set_center_time(obj, center[0], row_time)
+                        found.append(obj)
                     with self._stream_counts_lock:
                         self.stream_invalid += invalid
                         self.stream_emitted += len(found)
@@ -614,7 +677,7 @@ def make_stream_detector(base, cfg):
             mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, self.ker_open)
             mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, self.ker_close)
             profile_t2 = perf_counter_ns()
-            n, lab, st, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+            n, lab, st, centroids = cv2.connectedComponentsWithStats(mask, connectivity=8)
             profile_t3 = perf_counter_ns()
             found, at_edge = [], 0
             rec, entry = snap['diag_rec'], snap['diag_entry']
@@ -658,15 +721,18 @@ def make_stream_detector(base, cfg):
                     filled = np.zeros((h, w), np.uint8)
                     cv2.drawContours(filled, contours, -1, 255, thickness=cv2.FILLED)
                     crop = cv2.copyTo(roi, filled)
-                t_front, lag = snap['timings'][r0-lo]
-                t_last, _ = snap['timings'][r1-1-lo]
-                found.append(dict(x0=a,x1=b,row0=r0,row1=r1,
-                                  area=area,crop=crop,t_front=t_front,
-                                  t_last=t_last,cam_lag_ms=lag,
-                                  track_id=track.ident,
-                                  track_row0=track.lo,
-                                  track_row1=track.last + 1,
-                                  camera_rows_per_sec=camera_rows_per_sec))
+                t_front, lag = timings[r0-lo]
+                t_last, _ = timings[r1-1-lo]
+                obj = dict(x0=a,x1=b,row0=r0,row1=r1,
+                           area=area,crop=crop,t_front=t_front,
+                           t_last=t_last,cam_lag_ms=lag,
+                           track_id=track.ident,
+                           track_row0=track.lo,
+                           track_row1=track.last + 1,
+                           camera_rows_per_sec=camera_rows_per_sec)
+                if center_timing:
+                    set_center_time(obj, start + float(centroids[i, 1]), row_time)
+                found.append(obj)
             profile_t4 = perf_counter_ns()
             if diagnostic:
                 try:

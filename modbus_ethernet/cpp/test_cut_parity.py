@@ -3,6 +3,7 @@
 import sys
 import threading
 import gc
+import math
 from pathlib import Path
 
 import cv2
@@ -20,7 +21,7 @@ def detector(backend):
     cfg = dict(X0=0, X1=100, GAP_ROWS=3, MIN_ROWS=6, MIN_AREA=10,
                TH=30, EDGE_OLD=2, MEDIAN_KERNEL=3, COL_STEP=4,
                TOUCH_PIXELS=2, _row_median=None, CLOSE_K=11, OPEN_K=3,
-               CUT_BACKEND=backend, ROWS_PER_SEC=4000)
+               CUT_BACKEND=backend, ROWS_PER_SEC=4000, CENTER_VALVE_TIMING=True)
     cls = make_stream_detector(Base, cfg)
     obj = object.__new__(cls)
     obj.ker_open = np.ones((3,3),np.uint8)
@@ -52,11 +53,13 @@ def compare(name, snap):
     gc.collect()  # Crop must own its bytes after the C++ result has been freed.
     assert edge_a==edge_b and len(a)==len(b), (name,edge_a,edge_b,len(a),len(b))
     for i,(x,y) in enumerate(zip(a,b)):
-        keys = ('x0','x1','row0','row1','area','t_front','t_last','cam_lag_ms')
+        keys = ('x0', 'x1', 'row0', 'row1', 'area', 't_front', 't_last',
+                'cam_lag_ms', 'center_row', 't_center')
         assert all(x[k]==y[k] for k in keys), (name,i,[(k,x[k],y[k]) for k in keys])
         assert np.array_equal(x['crop'],y['crop']), (name,i,'crop mismatch')
     assert (py.stream_invalid,py.stream_empty)==(cpp.stream_invalid,cpp.stream_empty)
     print(f"{name}: OK, crops={len(a)}, edge={edge_a}")
+    return a
 
 
 def main():
@@ -67,6 +70,11 @@ def main():
                               (r,25,34) if r%2 else (r,52,61)
                               for r in range(1010,1031)]))
     compare('edge',snapshot(4,[(r,0,11) for r in range(1012,1030)]))
+    asymmetric = snapshot(5, [(r, 25, 55 if r < 1020 else 33)
+                              for r in range(1010, 1035)])
+    obj, = compare('asymmetric', asymmetric)
+    assert obj['center_row'] < (obj['row0'] + obj['row1'] - 1) / 2
+    assert math.isclose(obj['t_center'], obj['center_row'] / 4000, abs_tol=1e-12)
     for seed in range(5,205):
         rng = np.random.default_rng(seed)
         runs = []

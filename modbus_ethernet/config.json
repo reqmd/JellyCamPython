@@ -36,7 +36,10 @@
     "npu_backend": "cpp",
     "npu_prepare_backend": "cpp",
     "duration_tick_ms": 0.5,
-    "ms_per_duration_unit": 0.5
+    "ms_per_duration_unit": 0.5,
+    "valve_timing": "centroid",
+    "processing_budget_ms": 9.0,
+    "centroid_late_ms": 1.0
   },
   "camera": {
     "flat_field": true,
@@ -57,14 +60,14 @@
   "logging": {
     "log_registers": false,
     "log_objects": true,
-    "log_summary": true,
+    "log_summary": false,
     "summary_sec": 10,
     "log_positions": false,
     "log_detector_debug": false,
     "npu_warn_ms": 4.0,
     "npu_detail_each": false,
-    "pipeline_timing": true,
-    "pipeline_timing_each": true
+    "pipeline_timing": false,
+    "pipeline_timing_each": false
   },
   "diagnostics": {
     "enabled": false,
@@ -91,6 +94,9 @@
     "tracker_backend": "cpp",
     "mask_capture_blocks": 0,
     "mask_capture_dir": "mask_captures",
-    "detection_backend": "cpp"
+    "detection_backend": "cpp",
+    "max_track_assembly_ms": 7.0,
+    "tracker_batch": true,
+    "cut_prepare_npu": true
   }
 }

@@ -80,12 +80,16 @@ GAIN = 200
 
 from valve_config import CONFIG as _LOG_CONFIG
 CUT_CONFIG = dict(_LOG_CONFIG.get("processing") or {})
+STREAM_MAX_ASSEMBLY_MS = CUT_CONFIG.get("max_track_assembly_ms", 0)
 CUT_ASYNC = bool(CUT_CONFIG.get("async_cut", False))
 CUT_BACKEND = str(CUT_CONFIG.get("cut_backend", "python")).lower()
+CUT_PREPARE_NPU = bool(CUT_CONFIG.get("cut_prepare_npu", False))
 DETECTION_BACKEND = str(CUT_CONFIG.get("detection_backend", "python")).lower()
+STREAM_TRACKER_BATCH = bool(CUT_CONFIG.get("tracker_batch", False))
 TRACKER_BACKEND = str(CUT_CONFIG.get("tracker_backend", "python")).lower()
 MASK_CAPTURE_BLOCKS = int(CUT_CONFIG.get("mask_capture_blocks", 0))
 MASK_CAPTURE_DIR = str(CUT_CONFIG.get("mask_capture_dir", "mask_captures"))
+CENTER_VALVE_TIMING = (_LOG_CONFIG.get("sorting") or {}).get("valve_timing") == "centroid"
 if MASK_CAPTURE_BLOCKS < 0 or MASK_CAPTURE_BLOCKS > 60000:
     raise ValueError("processing.mask_capture_blocks: значение должно быть 0..60000")
 CUT_QUEUE_SIZE = max(1, int(CUT_CONFIG.get("cut_queue_size", 32)))
@@ -227,7 +231,7 @@ MIN_ROW_PIXELS = 25
 GAP_ROWS = 3
 MIN_ROWS = 6
 TH = 30
-MIN_AREA = 200
+MIN_AREA = 50
 # Вырезка предметов для сортировки. Маска строится так же, как в
 # capture_simple.py, на котором набирались картинки для обучения: отличие
 # от фона, открытие ядром OPEN_K (убрать одиночные точки), замыкание
@@ -716,7 +720,9 @@ class ObjectDetector:
         mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, self.ker_open)
         mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, self.ker_close)
 
-        n, lab, st, _ = cv2.connectedComponentsWithStats(mask, 8)
+        if CENTER_VALVE_TIMING:
+            from stream_detector import set_center_time
+        n, lab, st, centroids = cv2.connectedComponentsWithStats(mask, connectivity=8)
         found, at_edge = [], 0
         for i in range(1, n):
             x, y, w, h, area = (int(v) for v in st[i])
@@ -742,13 +748,16 @@ class ObjectDetector:
                 # снимках, по которым её учили.
                 crop = cv2.medianBlur(crop, MEDIAN_KERNEL)
             crop[filled == 0] = 0
-            found.append({
+            obj = {
                 "x0": X0 + x, "x1": X0 + x + w,
                 "row0": start + y, "row1": start + y + h,
                 "area": area, "crop": crop,
                 "t_front": self.row_time(start + y),
                 "cam_lag_ms": self.row_lag(start + y),
-            })
+            }
+            if CENTER_VALVE_TIMING:
+                set_center_time(obj, start + float(centroids[i, 1]), self.row_time)
+            found.append(obj)
         return found, at_edge
 
     def _rows(self, start, n):
@@ -968,7 +977,7 @@ class LineCamera:
         self.cut_profile_samples = {name: deque(maxlen=4096) for name in
             ('ВырОч', 'Выр', 'ВырПор', 'МаскаВыр', 'Морф', 'Компон', 'Кроп',
              'ВходCPP', 'ВызовCPP', 'ЭкспCPP', 'ОбъектыCPP', 'МетаCPP',
-             'ОсвCPP')}
+             'ОсвCPP', 'ПодгВырCPP')}
         self.snapshot_n = 0
         self.snapshot_sum_ns = 0
         self.snapshot_max_ns = 0
@@ -1492,7 +1501,8 @@ class LineCamera:
                                ('bridge_export_ms', 'ЭкспCPP'),
                                ('bridge_objects_ms', 'ОбъектыCPP'),
                                ('bridge_metadata_ms', 'МетаCPP'),
-                               ('bridge_cleanup_ms', 'ОсвCPP')):
+                               ('bridge_cleanup_ms', 'ОсвCPP'),
+                               ('cut_prepare_ms', 'ПодгВырCPP')):
                 if key in d:
                     self.cut_profile_samples[label].append(d[key])
             self.cut_order_wait_n += 1
@@ -1570,9 +1580,10 @@ class LineCamera:
         The snapshot *owns* the RGB rows and timestamps. A worker never reads
         the mutable camera history or the current diagnostic entry.
         """
-        sink = _object_sink
-        if sink is None:
+        target = _object_sink
+        if target is None:
             return
+        sink, npu_size = target
         t_found = time.monotonic()
         track = getattr(det, '_current_track', None)
         capture_ctx = (*det.row_pipeline(track.last if track is not None else hi-1),
@@ -1594,6 +1605,8 @@ class LineCamera:
                                        snap_end_ns - snap_start_ns)
             if snap is None:
                 return
+            if npu_size is not None:
+                snap['npu_size'] = npu_size
             job_id = self._cut_job_next
             self._cut_job_next += 1
             enqueued_at = time.monotonic()
@@ -1879,13 +1892,14 @@ _thread = None
 _object_sink = None
 
 
-def set_object_sink(sink):
+def set_object_sink(sink, npu_size=None):
     """
     Кому отдавать предметы во время сортировки: sink(предметы, у_края).
     None - не отдавать никому, детектор работает только на съёмку.
+    npu_size - (ширина, высота) для подготовки тензора при вырезании.
     """
     global _object_sink
-    _object_sink = sink
+    _object_sink = None if sink is None else (sink, npu_size)
 
 
 def _startup():
@@ -2045,6 +2059,8 @@ def sorting_metrics():
                       stream_emitted=d.stream_emitted,
                       stream_empty=d.stream_empty,
                       stream_invalid=d.stream_invalid,
+                      stream_assembly_limit_rows=d.stream_assembly_limit_rows,
+                      stream_assembly_skipped=d.stream_assembly_skipped,
                       stream_resets=d.stream_resets,
                       stream_merged=d._tracker.merged,
                       stream_active=len(d._tracker.active),

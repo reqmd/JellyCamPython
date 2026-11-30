@@ -15,10 +15,11 @@
        выбираются клапаны: зона клапана тянется от середины до соседа слева
        до середины до соседа справа, координаты присылает приложение.
        Предмет отбивают все клапаны, в зону которых он попал.
-    5. Клапаны открываются через задержку из регистра 11 после того, как
-       передний край предмета прошёл под камерой, на время из регистра 10.
+    5. Срок SPI отсчитывается от переднего края или от центра маски
+       (sorting.valve_timing). В режиме centroid к задержке из регистра 11
+       прибавляется sorting.processing_budget_ms.
        Задержка - в тактах по 250 мкс (настройка delay_tick_ms): 10 в
-       приложении - это 2,5 мс, 40 - 10 мс. Длительность - в мс.
+       приложении - это 2,5 мс, 40 - 10 мс. Импульс задаёт регистр 10.
 
 Регистр 1 с любым значением, кроме 2, останавливает сортировку; метка
 съёмки в 401999 - тоже.
@@ -36,6 +37,7 @@
 
 import heapq
 import itertools
+import math
 import os
 import queue
 import threading
@@ -102,6 +104,11 @@ SORT_DEFAULTS = {
     # кадр уходит 0..31 единиц). 1.0 - число из регистра 10 уходит в
     # кадр как есть.
     "ms_per_duration_unit": 1.0,
+    # В режиме centroid срок SPI = время съёмки центра + бюджет + регистр 11.
+    # Бюджет отсчитывается от первой строки для статистики готовности решения.
+    "valve_timing": "front",
+    "processing_budget_ms": 10.0,
+    "centroid_late_ms": 1.0,
     # Решение может опоздать: предмет уже пролетел мимо клапанов. Если
     # опоздание меньше этого, клапан открывается сразу; если больше -
     # не открывается совсем, а в сводке растёт счётчик опозданий.
@@ -140,6 +147,15 @@ SORT_DEFAULTS = {
 
 CFG = dict(SORT_DEFAULTS)
 CFG.update(CONFIG.get("sorting") or {})
+if CFG["valve_timing"] not in ("front", "centroid"):
+    raise ValueError("sorting.valve_timing: задайте front или centroid")
+CENTER_VALVE_TIMING = CFG["valve_timing"] == "centroid"
+PROCESSING_BUDGET_MS = float(CFG["processing_budget_ms"])
+CENTROID_LATE_MS = float(CFG["centroid_late_ms"])
+if not math.isfinite(PROCESSING_BUDGET_MS) or PROCESSING_BUDGET_MS < 0:
+    raise ValueError("sorting.processing_budget_ms: задайте конечное число >= 0")
+if not math.isfinite(CENTROID_LATE_MS) or CENTROID_LATE_MS <= 0:
+    raise ValueError("sorting.centroid_late_ms: задайте конечное число > 0")
 NPU_CORES = CFG.get("npu_cores", [int(CFG["npu_core"])])
 if (not isinstance(NPU_CORES, list) or not NPU_CORES
         or any(type(core) is not int or core not in (-1, 0, 1, 2) for core in NPU_CORES)
@@ -303,7 +319,7 @@ class Classifier:
               f"max_call={max_call} source={crop_path or 'synthetic'} "
               f"crop={crop.shape[1]}x{crop.shape[0]}")
 
-    def classify_timed(self, crop_bgr):
+    def classify_timed(self, crop_bgr=None, *, npu_input=None):
         """(class, confidence, timings): preparation / RKNN / result, ms.
 
         `thread_cpu_ms` measures CPU consumption by this Python thread,
@@ -312,7 +328,12 @@ class Classifier:
         which device or lock caused a long call.
         """
         start = time.perf_counter_ns()
-        if self.prepare_backend == 'cpp':
+        if npu_input is not None:
+            if (npu_input.shape != (1, self.height, self.width, 3)
+                    or npu_input.dtype != np.uint8 or not npu_input.flags.c_contiguous):
+                raise ValueError("неверный RGB-тензор из C++ вырезания")
+            inp = npu_input
+        elif self.prepare_backend == 'cpp':
             inp = self.cpp_prepare(crop_bgr, self.width, self.height)
         else:
             padded = resize_pad(crop_bgr, self.width, self.height)
@@ -329,7 +350,7 @@ class Classifier:
         confidence = float(e[idx] / e.sum())
         end = time.perf_counter_ns()
         return (self.classes[idx], confidence, {
-            'Подг': (before_rknn-start) / 1e6,
+            'Подг': (before_rknn-start) / 1e6 if npu_input is None else 0.0,
             'RKNN': (after_rknn-before_rknn) / 1e6,
             'Рез': (end-after_rknn) / 1e6,
             'RKNN_CPU': (cpu_after-cpu_before) / 1e6,
@@ -472,7 +493,7 @@ _logger_base = 0
 _spi_inflight = 0
 
 _objects = queue.Queue(maxsize=256)
-_events = []                 # куча (когда, номер, клапаны, единиц, сессия)
+_events = []                 # куча (срок, ID события, клапаны, единиц, сессия, номер объекта)
 _events_cv = threading.Condition(_lock)
 _seq = itertools.count()
 _threads = []
@@ -491,6 +512,7 @@ class _Stats:
         self.npu_pending = 0  # individual crops, including current queue bundle
         self.npu_peak = 0
         self.npu_bundle_peak = 0
+        self.npu_prepared_in_cut = 0
         self.by_class = {}
         self.rejected = 0       # поставлены в очередь клапанов (не факт отбивания)
         self.low_conf = 0
@@ -499,6 +521,10 @@ class _Stats:
         self.spi_errors = 0
         self.late = 0           # решения, поставленные в очередь позже срока
         self.too_late = 0       # команда отменена по пределу опоздания
+        self.budget_measured = 0
+        self.budget_over = 0
+        self.no_center_time = 0
+        self.spi_expired = 0
         self.at_edge = 0
         self.dropped = 0
         self.unknown = 0
@@ -520,6 +546,8 @@ class _Stats:
             ("без модели", self.unknown), ("ошибки", self.errors)) if value]
         if bad:
             text += " | " + " ".join(bad)
+        if CENTER_VALVE_TIMING:
+            text += f" | {self.center_timing_text()}"
         text += f" | NPUоч пик={self.npu_peak} тек={self.npu_pending}"
         if self.latency:
             text += (f" | Итог сред={np.mean(self.latency):.2f} "
@@ -531,8 +559,14 @@ class _Stats:
         return sum(v for k, v in self.by_class.items()
                    if k not in CFG["reject_classes"])
 
+    def center_timing_text(self):
+        return (f"Отброс: обсчёт >{PROCESSING_BUDGET_MS:g} мс="
+                f"{self.budget_over}/{self.budget_measured} | "
+                f"без времени центра={self.no_center_time} | "
+                f"просрочено перед SPI={self.spi_expired}")
+
     def line(self):
-        n = self.rejected + self.too_late + self.low_conf + self.no_valve
+        n = self.rejected + self.too_late + self.low_conf + self.no_valve + self.no_center_time
         on = self.rejected - self.late
         pct = lambda v: f" ({100*v/n:.1f}%)" if n else ""
         cls = " | ".join(f"Класс {k}: {v}" for k, v in sorted(self.by_class.items()))
@@ -556,6 +590,10 @@ class _Stats:
             else:
                 lines.append(f"  {name:<14} {'—':>8} {'—':>8} {'—':>8} {'—':>8}")
         lines.append(f"  SPI: успешных кадров={self.fired} | ошибок={self.spi_errors}")
+        if self.npu_prepared_in_cut:
+            lines.append(f"  Вход NPU из вырезания={self.npu_prepared_in_cut}/{self.seen}")
+        if CENTER_VALVE_TIMING:
+            lines.append(f"  {self.center_timing_text()}")
         return "\n".join(lines)
 
 
@@ -610,6 +648,9 @@ def _camera_summary(before, after):
                  f"до снимка (площадь/край)={delta('stream_prefilter_area')}/"
                  f"{delta('stream_prefilter_edge')} объединено={delta('stream_merged')} "
                  f"сброшено={delta('stream_resets')} активно на стоп={after['stream_active']}")
+        if after.get('stream_assembly_limit_rows') is not None:
+            text += (f" | длиннее лимита сбора={delta('stream_assembly_skipped')} "
+                     f"(лимит {after['stream_assembly_limit_rows']} строк)")
         if n > 0:
             text += (f" | индекс строк={delta('stream_tracker_indexed_rows')} "
                      f"линейных={delta('stream_tracker_linear_rows')} "
@@ -684,10 +725,12 @@ def _read_params():
 
 def _params_text():
     """Регистры 10 и 11 вместе с тем, сколько это в миллисекундах."""
+    anchor = (f"{PROCESSING_BUDGET_MS + _delay_ms:g} мс от центра "
+              f"(бюджет {PROCESSING_BUDGET_MS:g} + поправка {_delay_ms:g} мс)"
+              if CENTER_VALVE_TIMING else f"{_delay_ms:g} мс после камеры")
     return (f"открывать на {_duration_ms:g} мс (регистр {DURATION_REG} = "
             f"{REGISTERS.get(DURATION_REG, 0)}, в кадр {_units}), через "
-            f"{_delay_ms:g} мс после камеры (регистр {DELAY_REG} = "
-            f"{REGISTERS.get(DELAY_REG, 0)})")
+            f"{anchor} (регистр {DELAY_REG} = {REGISTERS.get(DELAY_REG, 0)})")
 
 
 def _check_layout(zones):
@@ -789,6 +832,9 @@ def _start():
           f"| отбиваем={reject}")
     print(f"  Клапаны: {len(zones)} | задержка={_delay_ms:.2f} мс | импульс={_duration_ms:.2f} мс "
           f"| инверсия={'ON' if CFG['mirror_x'] else 'OFF'}")
+    if CENTER_VALVE_TIMING:
+        print(f"  Клапаны по центру: {_params_text()} | "
+              f"допуск опоздания={CENTROID_LATE_MS:g} мс")
     _check_layout(zones)
     if _classifier_error:
         print(f"сортировка: сеть недоступна - {_classifier_error}. "
@@ -806,8 +852,24 @@ def _start():
          'MIN_ROWS','MIN_AREA','STREAM_LINK_X','STREAM_MIN_RUN','OPEN_K','CLOSE_K','EDGE_OLD','MEDIAN_KERNEL')}
     diag_params.update(delay_ms=_delay_ms, duration_ms=_duration_ms,
                        reject_classes=reject, mirror_x=bool(CFG['mirror_x']))
+    if CENTER_VALVE_TIMING:
+        diag_params.update(valve_timing=CFG["valve_timing"],
+                           processing_budget_ms=PROCESSING_BUDGET_MS,
+                           centroid_late_ms=CENTROID_LATE_MS)
     diag.start(session, line_camera._camera, diag_params)
-    line_camera.set_object_sink(lambda objs, edge: _on_objects(objs, edge, session))
+    npu_size = None
+    if line_camera.CUT_PREPARE_NPU:
+        if (line_camera.STREAM_TRACKING and line_camera.CUT_ASYNC
+                and line_camera.CUT_BACKEND == "cpp" and model is not None
+                and model.prepare_backend == "cpp"
+                and not CFG["save_dir"] and diag.current() is None):
+            npu_size = (model.width, model.height)
+            print(f"  CUT_PREPARE_NPU=ON | RGB {model.width}x{model.height}")
+        else:
+            print("  CUT_PREPARE_NPU=OFF | нужен STREAM async, cut=cpp, "
+                  "npu_prepare_backend=cpp, без диагностики и сохранения вырезок")
+    line_camera.set_object_sink(lambda objs, edge: _on_objects(objs, edge, session),
+                                npu_size=npu_size)
 
 
 def _stop(why):
@@ -956,12 +1018,13 @@ def _cut_detail(obj, due, front):
                        ("ЭкспCPP", "bridge_export_ms"),
                        ("ОбъектыCPP", "bridge_objects_ms"),
                        ("МетаCPP", "bridge_metadata_ms"),
-                       ("ОсвCPP", "bridge_cleanup_ms")):
+                       ("ОсвCPP", "bridge_cleanup_ms"),
+                       ("ПодгВырCPP", "cut_prepare_ms")):
         if key in profile:
             fields.append(f"{label}={profile[key]:.2f}")
     for label, key in (("ОстВход", "cut_started_at"), ("ОстВыход", "cut_finished_at")):
         stamp = obj.get(key)
-        if front is None or stamp is None:
+        if due is None or front is None or stamp is None:
             fields.append(f"{label}=—")
         else:
             fields.append(f"{label}={(due - stamp) * 1000:+.2f}")
@@ -969,7 +1032,7 @@ def _cut_detail(obj, due, front):
 
 
 def _decide(obj, received, session, model, core):
-    """Классификация и прежняя политика планирования; новый только лог."""
+    """Классификация и постановка команды отброса на назначенное время."""
     with _lock:
         if not _active or session != _session:
             return
@@ -977,10 +1040,13 @@ def _decide(obj, received, session, model, core):
             _count("seen")
             _count("unknown")
             return
-    crop = obj["crop"]
+    npu_input = obj.get("npu_input")
+    crop = obj["crop"] if npu_input is None else None
     nn_start_mono_ns = time.monotonic_ns()
     t_nn = time.monotonic()
-    if hasattr(model, 'classify_timed'):
+    if npu_input is not None:
+        name, conf, npu_detail = model.classify_timed(npu_input=npu_input)
+    elif hasattr(model, 'classify_timed'):
         name, conf, npu_detail = model.classify_timed(crop)
     else:
         name, conf = model(crop)
@@ -996,12 +1062,13 @@ def _decide(obj, received, session, model, core):
               f'RKNN={npu_detail.get("RKNN", nn_ms):.2f} '
               f'результат={npu_detail.get("Рез", 0):.2f} '
               f'CPU в RKNN={npu_detail.get("RKNN_CPU", 0):.2f} мс')
-    _save_crop(crop, name, conf, session)
+    if crop is not None:
+        _save_crop(crop, name, conf, session)
 
-    # Срок по-прежнему отсчитывается от t_front. Измеряем решение
-    # после вычисления клапанов, непосредственно перед планированием.
+    # Статистику по-прежнему считаем от первой строки.
     actual_front = obj.get("t_front")
     t_front = actual_front if actual_front is not None else received
+    t_center = obj.get("t_center") if CENTER_VALVE_TIMING else None
     t_last = obj.get("t_last")
     t_found = obj.get("t_found")
     cut_end = obj.get("t_cut_end")
@@ -1042,6 +1109,8 @@ def _decide(obj, received, session, model, core):
             parts["Проч"] = lat - sum(parts.get(k, 0) for k in
                 ("Сбор", "Дет", "Сним", "ВырОч", "Выр", "ВырПор", "Оч", "NPU"))
         _count("seen")
+        if npu_input is not None:
+            _count("npu_prepared_in_cut")
         _stats.by_class[name] = _stats.by_class.get(name, 0) + 1
         _total.by_class[name] = _total.by_class.get(name, 0) + 1
         if actual_front is not None:
@@ -1053,10 +1122,23 @@ def _decide(obj, received, session, model, core):
             _stats.parts[k].append(v)
             _total.parts[k].append(v)
         number = _total.seen
-        due = t_front + _delay_ms / 1000
-        wait = (due - now) * 1000
+        if CENTER_VALVE_TIMING:
+            due = (None if t_center is None else
+                   t_center + (PROCESSING_BUDGET_MS + _delay_ms) / 1000)
+            late_limit = CENTROID_LATE_MS
+        else:
+            due = t_front + _delay_ms / 1000
+            late_limit = float(CFG["late_limit_ms"])
+        wait = (due - now) * 1000 if due is not None else None
         event_id = None
-        if name not in CFG["reject_classes"]:
+        reject = name in CFG["reject_classes"]
+        budget_over = (lat > PROCESSING_BUDGET_MS
+                       if CENTER_VALVE_TIMING and reject and actual_front is not None else None)
+        if budget_over is not None:
+            _count("budget_measured")
+            if budget_over:
+                _count("budget_over")
+        if not reject:
             status = "ПРОХОД"
         elif conf < float(CFG["min_confidence"]):
             _count("low_conf")
@@ -1064,20 +1146,23 @@ def _decide(obj, received, session, model, core):
         elif not hit:
             _count("no_valve")
             status = "НЕ ОТПРАВЛЕН: вне клапанов"
-        elif wait < -float(CFG["late_limit_ms"]):
+        elif due is None:
+            _count("no_center_time")
+            status = "НЕ ОТПРАВЛЕН: нет времени центра"
+        elif wait < -late_limit:
             _count("too_late")
             status = f"НЕ ОТПРАВЛЕН +{-wait:.2f}"
         else:
             _count("rejected")
             event_id = next(_seq)
-            heapq.heappush(_events, (due, event_id, hit, _units, session))
+            heapq.heappush(_events, (due, event_id, hit, _units, session, number))
             _events_cv.notify()
             if wait < 0:
                 _count("late")
                 status = f"ПОЗДНО +{-wait:.2f}"
             else:
                 status = f"OK +{wait:.2f}"
-        if actual_front is None:
+        if actual_front is None and not CENTER_VALVE_TIMING:
             status += " [нет метки камеры; срок от очереди]"
         rec = diag.current()
         if rec is not None and rec.session == session:
@@ -1085,7 +1170,8 @@ def _decide(obj, received, session, model, core):
                 rec.decision(obj.get('_diag_entry'), dict(number=number, track_id=obj.get('track_id'),
                     x0=obj['x0'], x1=obj['x1'], row0=obj['row0'], row1=obj['row1'], area=obj['area'],
                     cls=str(name), confidence=float(conf), parts=parts, latency_ms=lat,
-                    status=status, valves=list(hit), event_id=event_id, due=due, decision=now))
+                    status=status, valves=list(hit), event_id=event_id, due=due, decision=now,
+                    center_row=obj.get("center_row"), t_center=t_center, budget_over=budget_over))
             except Exception as e:
                 rec.error(e)
         if ASSEMBLY_WARN_MS and parts.get('Сбор', 0) > ASSEMBLY_WARN_MS:
@@ -1130,6 +1216,9 @@ def _decide(obj, received, session, model, core):
                 stages += f" Проч={fmt('Проч')}"
             total = f"{lat:.2f}" if actual_front is not None else "—"
             tail = f" | клапаны={_span(hit)} [{where}]" if LOG_POSITIONS else ""
+            if CENTER_VALVE_TIMING and t_center is not None and actual_front is not None:
+                tail += (f" | ЦентрY={obj['center_row']:.2f} "
+                         f"ЦентрОтНач={(t_center - actual_front) * 1000:.2f} мс")
             job = obj.get('cut_job_id')
             job_label = (f" | Зад={job}/{obj.get('cut_component_id', 1)}"
                          if job is not None else "")
@@ -1195,7 +1284,10 @@ def _summary_worker():
                 if now - _summary_at >= SUMMARY_SEC:
                     if _active:
                         print(f"GC RSS session={_session} MiB={rss_mib():.2f}")
-                    if LOG_SUMMARY and _active and (_stats.seen or _stats.dropped or _stats.spi_errors or _stats.errors or _stats.at_edge or _stats.fired):
+                    if LOG_SUMMARY and _active and (
+                            _stats.seen or _stats.dropped or _stats.spi_errors
+                            or _stats.errors or _stats.at_edge or _stats.fired
+                            or _stats.spi_expired):
                         snapshot = (_session, now - _summary_at, _stats)
                     _stats = _Stats()
                     _summary_at = now
@@ -1213,9 +1305,8 @@ def _summary_worker():
 
 def _firer():
     """
-    Поток клапанов: ждёт момента и отправляет кадр. Команды, которые
-    приходятся на одно и то же время с точностью до merge_ms, уходят
-    одним кадром.
+    Поток клапанов ждёт срока SPI. В режиме centroid один кадр объединяет
+    только команды с одинаковыми сроком и длительностью импульса.
     """
     global _spi_inflight
     merge = float(CFG["merge_ms"]) / 1000
@@ -1230,37 +1321,52 @@ def _firer():
                 continue
             batch, units = set(), 0
             batch_dues = []
-            batch_ids = []
+            batch_ids, batch_numbers = [], []
             batch_session = _session
-            while _events and _events[0][0] <= now + merge:
-                event_due, event_id, hit, u, session = heapq.heappop(_events)
+            cutoff = due if CENTER_VALVE_TIMING else now + merge
+            while _events and _events[0][0] <= cutoff:
+                if CENTER_VALVE_TIMING and batch and _events[0][3] != units:
+                    break
+                event_due, event_id, hit, u, session, number = heapq.heappop(_events)
                 if session == _session and _active:
                     batch.update(hit)
                     units = max(units, u)
                     batch_dues.append(event_due)
                     batch_ids.append(event_id)
+                    batch_numbers.append(number)
             if batch:
                 _spi_inflight += 1
         if batch:
+            valve_numbers = sorted(batch)
             t_spi = time.monotonic()
+            spi_expired = CENTER_VALVE_TIMING and t_spi > due + CENTROID_LATE_MS / 1000
             ok = False
             try:
-                ok = valves.fire_many(sorted(batch), units)
+                if not spi_expired:
+                    ok = valves.fire_many(valve_numbers, units)
             except Exception as exc:
                 print(f"SPI ERROR: {exc!r}")
             finally:
                 with _lock:
                     _spi_inflight -= 1
                     if _active and batch_session == _session:
-                        _count("fired" if ok else "spi_errors")
+                        if spi_expired:
+                            _count("spi_expired", len(batch_ids))
+                        else:
+                            _count("fired" if ok else "spi_errors")
                         if ok:
                             values = [(t_spi - d) * 1000 for d in batch_dues]
                             _stats.spi_late.extend(values)
                             _total.spi_late.extend(values)
+            if spi_expired:
+                numbers = ", ".join(f"#{n:04d}" for n in batch_numbers)
+                print(f"SPI: сессия {batch_session}, просрочено {numbers} "
+                      f"на {(t_spi - due) * 1000:.2f} мс")
+                continue
             rec = diag.current()
             if rec is not None and rec.session == batch_session:
                 try:
-                    rec.spi(dict(event_ids=batch_ids, valves=sorted(batch), units=units,
+                    rec.spi(dict(event_ids=batch_ids, valves=valve_numbers, units=units,
                                  due=batch_dues, t_spi=t_spi, ok=bool(ok)))
                 except Exception as e:
                     rec.error(e)

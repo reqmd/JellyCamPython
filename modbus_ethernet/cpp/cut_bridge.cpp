@@ -1,4 +1,4 @@
-#include <opencv2/imgproc.hpp>
+#include "prepare_rgb.hpp"
 
 #include <chrono>
 #include <cstdint>
@@ -19,6 +19,7 @@ struct Crop {
     int64_t row0, row1;
     int area, width, height;
     cv::Mat pixels;
+    double center_row;
 };
 struct Result {
     std::vector<Crop> crops;
@@ -130,7 +131,8 @@ int jelly_cut(const uint8_t* rows, int rows_h, int rows_w, size_t row_stride,
             if (!crop.isContinuous() || bytes > (64u << 20) - result->output_bytes)
                 throw std::runtime_error("crop output is non-contiguous or exceeds 64 MiB");
             result->output_bytes += bytes;
-            result->crops.push_back({a,b,r0,r1,area,w,h,std::move(crop)});
+            result->crops.push_back({a,b,r0,r1,area,w,h,std::move(crop),
+                                     start + centroids.at<double>(i,1)});
         }
         const auto t4 = Clock::now();
         result->mask_ms=millis(t0,t1);
@@ -151,23 +153,35 @@ int jelly_cut(const uint8_t* rows, int rows_h, int rows_w, size_t row_stride,
     }
 }
 
-int jelly_cut_export(void* handle, JellyCutItem* items, size_t item_capacity,
-                     uint8_t* pixels, size_t pixel_capacity,
-                     char* error, size_t error_size) {
+static int export_crops(void* handle, JellyCutItem* items, size_t item_capacity,
+                        uint8_t* pixels, size_t pixel_capacity, double* center_rows,
+                        int npu_width, int npu_height, double* prepare_ms,
+                        char* error, size_t error_size) {
     try {
         if (!handle || !items || !pixels)
             throw std::runtime_error("null export buffer");
         const auto& result=*static_cast<Result*>(handle);
-        if (item_capacity < result.crops.size() ||
-            pixel_capacity < result.output_bytes)
+        const size_t tensor_bytes = static_cast<size_t>(npu_width) * npu_height * 3;
+        if (item_capacity < result.crops.size() || (tensor_bytes
+                ? result.crops.size() > pixel_capacity / tensor_bytes
+                : pixel_capacity < result.output_bytes))
             throw std::runtime_error("export buffer too small");
+        if (prepare_ms) *prepare_ms = 0;
         size_t offset=0;
         for (size_t i=0; i<result.crops.size(); ++i) {
             const auto& c=result.crops[i];
-            const size_t bytes=static_cast<size_t>(c.width)*c.height*3;
-            std::memcpy(pixels+offset,c.pixels.ptr<uint8_t>(0),bytes);
+            const size_t bytes = tensor_bytes ? tensor_bytes : static_cast<size_t>(c.width)*c.height*3;
+            if (tensor_bytes) {
+                const auto start = Clock::now();
+                cv::Mat rgb(npu_height, npu_width, CV_8UC3, pixels + offset);
+                jelly::prepare_rgb(c.pixels, rgb);
+                *prepare_ms += millis(start, Clock::now());
+            } else {
+                std::memcpy(pixels+offset,c.pixels.ptr<uint8_t>(0),bytes);
+            }
             items[i]={c.x0,c.x1,c.row0,c.row1,c.area,c.width,c.height,
                       offset,bytes};
+            if (center_rows) center_rows[i] = c.center_row;
             offset+=bytes;
         }
         return 0;
@@ -178,6 +192,33 @@ int jelly_cut_export(void* handle, JellyCutItem* items, size_t item_capacity,
         err(error,error_size,"unknown C++ export error");
         return -1;
     }
+}
+
+int jelly_cut_export_with_centroids(void* handle, JellyCutItem* items,
+                                    size_t item_capacity, uint8_t* pixels,
+                                    size_t pixel_capacity, double* center_rows,
+                                    char* error, size_t error_size) {
+    return export_crops(handle, items, item_capacity, pixels, pixel_capacity,
+                        center_rows, 0, 0, nullptr, error, error_size);
+}
+
+int jelly_cut_export_npu(void* handle, JellyCutItem* items, size_t item_capacity,
+                         uint8_t* pixels, size_t pixel_capacity, double* center_rows,
+                         int width, int height, double* prepare_ms,
+                         char* error, size_t error_size) {
+    if (width < 1 || width > 4096 || height < 1 || height > 4096 || !prepare_ms) {
+        err(error, error_size, "invalid NPU input dimensions or timing buffer");
+        return -1;
+    }
+    return export_crops(handle, items, item_capacity, pixels, pixel_capacity,
+                        center_rows, width, height, prepare_ms, error, error_size);
+}
+
+int jelly_cut_export(void* handle, JellyCutItem* items, size_t item_capacity,
+                     uint8_t* pixels, size_t pixel_capacity,
+                     char* error, size_t error_size) {
+    return jelly_cut_export_with_centroids(handle, items, item_capacity, pixels,
+                                          pixel_capacity, nullptr, error, error_size);
 }
 void jelly_cut_destroy(void* handle) { delete static_cast<Result*>(handle); }
 } // extern "C"

@@ -22,7 +22,7 @@ class _Stats(C.Structure):
 
 
 class CppCut:
-    def __init__(self):
+    def __init__(self, with_centroids=False, prepare_npu=False):
         library = Path(__file__).with_name("cpp") / "libjelly_cut.so"
         if not library.exists():
             raise RuntimeError(f"нет C++ библиотеки вырезания: {library}")
@@ -33,14 +33,34 @@ class CppCut:
             C.c_int, C.c_int, C.c_int, C.POINTER(C.c_void_p),
             C.POINTER(_Stats), C.c_void_p, C.c_size_t]
         self.lib.jelly_cut.restype = C.c_int
-        self.lib.jelly_cut_export.argtypes = [C.c_void_p, C.POINTER(_Item),
-            C.c_size_t, C.c_void_p, C.c_size_t, C.c_void_p, C.c_size_t]
-        self.lib.jelly_cut_export.restype = C.c_int
+        self.with_centroids = with_centroids
+        export_args = [C.c_void_p, C.POINTER(_Item), C.c_size_t, C.c_void_p, C.c_size_t]
+        if with_centroids:
+            self.export = getattr(self.lib, "jelly_cut_export_with_centroids", None)
+            if self.export is None:
+                raise RuntimeError("для valve_timing=centroid пересоберите: "
+                                   "make -C cpp libjelly_cut.so")
+            export_args.append(C.POINTER(C.c_double))
+        else:
+            self.export = self.lib.jelly_cut_export
+        self.export.argtypes = export_args + [C.c_void_p, C.c_size_t]
+        self.export.restype = C.c_int
+        self.export_npu = None
+        if prepare_npu:
+            self.export_npu = getattr(self.lib, "jelly_cut_export_npu", None)
+            if self.export_npu is None:
+                raise RuntimeError("для cut_prepare_npu пересоберите: "
+                                   "make -C cpp libjelly_cut.so")
+            self.export_npu.argtypes = [
+                C.c_void_p, C.POINTER(_Item), C.c_size_t, C.c_void_p, C.c_size_t,
+                C.POINTER(C.c_double), C.c_int, C.c_int, C.POINTER(C.c_double),
+                C.c_void_p, C.c_size_t]
+            self.export_npu.restype = C.c_int
         self.lib.jelly_cut_destroy.argtypes = [C.c_void_p]
         self.lib.jelly_cut_destroy.restype = None
 
     def extract(self, snap, *, left, right, halo, x0, x1, edge, min_area,
-                median_kernel, open_kernel, close_kernel):
+                median_kernel, open_kernel, close_kernel, npu_size=None):
         start_ns = perf_counter_ns()
         rows = np.ascontiguousarray(snap['rows'], dtype=np.uint8)
         runs = np.ascontiguousarray(snap['track'].runs, dtype=np.int64).reshape(-1, 3)
@@ -64,25 +84,50 @@ class CppCut:
             raise RuntimeError(f"C++ вырезание: {error.value.decode(errors='replace')}")
         profile = None
         try:
-            # One owned NumPy buffer for every crop from this snapshot. Views
-            # keep this buffer alive after the native result is destroyed.
-            pixels = np.empty(max(1, stats.output_bytes), dtype=np.uint8)
+            # Views hold one NumPy-owned output buffer per snapshot.
+            output_bytes = stats.output_bytes
+            prepare_ms = None
+            if npu_size is not None:
+                width, height = npu_size
+                if not (self.export_npu and 1 <= width <= 4096 and 1 <= height <= 4096):
+                    raise ValueError("C++ вырезание: неподдерживаемый вход NPU")
+                tensor_bytes = height * width * 3
+                output_bytes = tensor_bytes * stats.count
+                if output_bytes > 64 * 1024**2:
+                    raise RuntimeError("C++ вырезание: тензоры превышают 64 МиБ")
+                prepare_ms = C.c_double()
+            pixels = np.empty(max(1, output_bytes), dtype=np.uint8)
             items = (_Item * max(1, stats.count))()
-            rc = self.lib.jelly_cut_export(handle, items, stats.count,
-                pixels.ctypes.data, stats.output_bytes, error, len(error))
+            args = (handle, items, stats.count, pixels.ctypes.data, output_bytes)
+            centers = (C.c_double * stats.count)() if self.with_centroids else None
+            if prepare_ms is not None:
+                rc = self.export_npu(*args, centers, width, height,
+                                     C.byref(prepare_ms), error, len(error))
+            else:
+                if centers is not None:
+                    args += (centers,)
+                rc = self.export(*args, error, len(error))
             if rc != 0:
                 raise RuntimeError(f"C++ вырезание: {error.value.decode(errors='replace')}")
             objects_start_ns = perf_counter_ns()
             found = []
             for index in range(stats.count):
                 item = items[index]
-                if item.bytes != item.width*item.height*3:
-                    raise RuntimeError("C++ вырезание: неверный размер crop")
-                if item.offset > stats.output_bytes or item.bytes > stats.output_bytes-item.offset:
-                    raise RuntimeError("C++ вырезание: crop вне выходного буфера")
-                crop = pixels[item.offset:item.offset+item.bytes].reshape(
-                    item.height,item.width,3)
-                found.append((item.x0,item.x1,item.row0,item.row1,item.area,crop))
+                if prepare_ms is None:
+                    shape = (item.height, item.width, 3)
+                    expected = item.width * item.height * 3
+                else:
+                    shape = (1, height, width, 3)
+                    expected = tensor_bytes
+                if item.bytes != expected:
+                    raise RuntimeError("C++ вырезание: неверный размер результата")
+                if item.offset > output_bytes or item.bytes > output_bytes-item.offset:
+                    raise RuntimeError("C++ вырезание: результат вне выходного буфера")
+                image = pixels[item.offset:item.offset+item.bytes].reshape(shape)
+                obj = (item.x0, item.x1, item.row0, item.row1, item.area, image)
+                if centers is not None:
+                    obj += (centers[index],)
+                found.append(obj)
             end_ns = perf_counter_ns()
             profile = {"mask_ms":stats.mask_ms,"morph_ms":stats.morph_ms,
                        "components_ms":stats.components_ms,"crop_ms":stats.crop_ms,
@@ -90,6 +135,8 @@ class CppCut:
                        "bridge_call_ms":(export_start_ns-call_ns)/1e6,
                        "bridge_export_ms":(objects_start_ns-export_start_ns)/1e6,
                        "bridge_objects_ms":(end_ns-objects_start_ns)/1e6}
+            if prepare_ms is not None:
+                profile["cut_prepare_ms"] = prepare_ms.value
             return found, stats.at_edge, stats.invalid, profile
         finally:
             cleanup_ns = perf_counter_ns()
