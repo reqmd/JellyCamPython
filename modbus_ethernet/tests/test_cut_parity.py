@@ -1,15 +1,12 @@
 """Run on Orange Pi after `make`: Python and C++ segmentation on identical tracks."""
 
-import sys
 import threading
 import gc
 import math
-from pathlib import Path
 
 import cv2
 import numpy as np
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from stream_detector import _Track, make_stream_detector
 
 

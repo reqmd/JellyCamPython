@@ -21,7 +21,7 @@ make -C cpp
 снимках и требует точного совпадения координат, площади и пикселей:
 
 ```bash
-python3 cpp/test_cut_parity.py
+python3 -m tests.test_cut_parity
 ```
 
 Если тест прошёл, укажите в `config.json`:
@@ -50,7 +50,7 @@ python3 cpp/test_cut_parity.py
 
 ```bash
 make -C cpp libjelly_cut.so
-python3 cpp/test_cut_parity.py
+python3 -m tests.test_cut_parity
 ```
 
 В новом варианте C++ выдаёт все метаданные и BGR-данные одним вызовом в
@@ -67,9 +67,9 @@ python3 cpp/test_cut_parity.py
 ```bash
 cd ~/JellyCamPython/modbus_ethernet
 make -C cpp libjelly_tracker.so libjelly_prepare.so
-python3 cpp/test_tracker_parity.py
-python3 cpp/test_prepare_parity.py
-python3 cpp/test_cut_parity.py
+python3 -m tests.test_tracker_parity
+python3 -m tests.test_prepare_parity
+python3 -m tests.test_cut_parity
 ```
 
 Тест подготовки требует точного совпадения всех пикселей с Python и установленной
@@ -119,7 +119,7 @@ python3 cpp/test_cut_parity.py
 После сообщения `STREAM маски сохранены` запустите:
 
 ```bash
-python3 cpp/replay_stream_masks.py mask_captures/stream_masks_YYYYMMDD_HHMMSS_ffffff.npz
+./run.sh replay-masks mask_captures/stream_masks_YYYYMMDD_HHMMSS_ffffff.npz
 ```
 
 Скрипт сравнивает все завершённые треки по порядку, строкам, координатам,

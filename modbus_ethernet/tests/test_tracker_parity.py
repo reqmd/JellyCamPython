@@ -1,10 +1,7 @@
 """Compare native and Python STREAM trackers on deterministic masks and merges."""
-import sys
-from pathlib import Path
 
 import numpy as np
 
-sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from stream_detector import _Tracker, _Track
 from cpp_tracker_backend import CppTracker
 

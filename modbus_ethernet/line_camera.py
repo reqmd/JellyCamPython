@@ -20,8 +20,8 @@
 Проверки и калибровки камеры (снимок, подборы выдержки, усиления,
 чёрного, выравнивание) - в camera_tools.py:
 
-    python3 camera_tools.py --selftest     # детекция без железа
-    python3 camera_tools.py --snap 3       # что видит камера
+    ./run.sh camera --selftest     # детекция без железа
+    ./run.sh camera --snap 3       # что видит камера
 
 Старые вызовы "python3 line_camera.py --ключ" тоже работают.
 """
@@ -75,7 +75,7 @@ FIXED_RATE = 2000.0
 # в 255). Читается обратно оно перевёрнутым: KSJ_AWAIBA_GetGain отдаёт
 # 255 - значение, поэтому --color-info при 200 показывает 55. На яркость
 # сильнее усиления влияет уровень чёрного (camera.black_level).
-# Подбор: python3 camera_tools.py --gain-sweep.
+# Подбор: ./run.sh camera --gain-sweep.
 GAIN = 200
 
 from valve_config import CONFIG as _LOG_CONFIG
@@ -159,13 +159,13 @@ BG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
 # захвата, на свой коэффициент для каждого столбца и канала. Дальше всё -
 # график приложения, детекция, снимок, вырезки для сети - видят уже ровную
 # картинку. Коэффициенты снимаются по пустой ленте:
-#     python3 camera_tools.py --flat
+#     ./run.sh camera --flat
 # и лежат в flat.npy. Включается в config: camera.flat_field.
 FLAT_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                          "flat.npy")
 FLAT_PIECES = 250               # порций на калибровку
 # Чёрное: что камера даёт при закрытом объективе, по столбцу и каналу.
-# Снимается python3 camera_tools.py --dark. Вычитается из каждой порции до
+# Снимается ./run.sh camera --dark. Вычитается из каждой порции до
 # выравнивания: иначе коэффициент выравнивания умножает и смещение
 # чёрного, и тёмные предметы получают ложный оттенок.
 DARK_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
@@ -202,7 +202,7 @@ def _band_from_config():
     двигают, а полоса должна совпадать с освещённой лентой: тёмные края
     за ней шумят, и если они попадают в полосу, каждая строка выглядит
     "занятой" - серия предметов не кончается никогда, и предметы не
-    захватываются вовсе. Смотреть по snap.png (python3 camera_tools.py --snap).
+    захватываются вовсе. Смотреть по snap.png (./run.sh camera --snap).
     """
     global X0, X1, MEDIAN_KERNEL
     cfg = _flat_settings()
@@ -1083,7 +1083,7 @@ class LineCamera:
         # Уровень чёрного: авто сенсора обрезало тёмное в 0 (замер с
         # закрытым объективом давал 0 во всех каналах), и тёмные предметы
         # теряли цвет. Поэтому его можно задать числом: camera.black_level,
-        # подбирается python3 camera_tools.py --black-sweep.
+        # подбирается ./run.sh camera --black-sweep.
         cfg = _flat_settings()
         gain = GAIN if cfg.get("gain") is None else int(cfg["gain"])
         black = cfg.get("black_level")
@@ -1743,7 +1743,7 @@ class LineCamera:
                                  dark[:, X0:X1].mean(axis=(0, 1))))
             else:
                 print(f"  вычитание чёрного ВКЛЮЧЕНО, но нет {DARK_FILE} - "
-                      f"снимите: python3 camera_tools.py --dark")
+                      f"снимите: ./run.sh camera --dark")
         m = cfg.get("ccm")
         if m is not None:
             if m == "sdk":
@@ -1771,7 +1771,7 @@ class LineCamera:
             return
         if not os.path.exists(FLAT_FILE):
             print(f"  выравнивание яркости ВКЛЮЧЕНО, но нет {FLAT_FILE} - "
-                  f"снимите: python3 camera_tools.py --flat; пока без него")
+                  f"снимите: ./run.sh camera --flat; пока без него")
             return
         gain = np.load(FLAT_FILE).astype(np.float32)
         if gain.ndim == 2:                  # старый файл: один на оба ряда
@@ -2103,7 +2103,7 @@ _detect_enabled = True
 
 def main():
     """Проверки и калибровки теперь в camera_tools.py; старые ключи работают."""
-    import camera_tools
+    from tools import camera_tools
     camera_tools.main()
 
 

@@ -4,22 +4,22 @@
 line_camera.py, чтобы тот не разрастался. Сервер при этом остановить:
 камера одна.
 
-    python3 camera_tools.py --calibrate          ВСЯ калибровка одной командой:
+    ./run.sh camera --calibrate          ВСЯ калибровка одной командой:
                                                  усиление, чёрное, выравнивание,
                                                  сама пишет config.json
-    python3 camera_tools.py --selftest           детекция без железа
-    python3 camera_tools.py --graph              живой график строки (нужен экран)
-    python3 camera_tools.py                      снимать кадры с предметами в png
-    python3 camera_tools.py --snap [сек]         что видит камера: snap.png, маска,
+    ./run.sh camera --selftest           детекция без железа
+    ./run.sh camera --graph              живой график строки (нужен экран)
+    ./run.sh camera                      снимать кадры с предметами в png
+    ./run.sh camera --snap [сек]         что видит камера: snap.png, маска,
                                                  шумные столбцы, подсказка по полосе
-    python3 camera_tools.py --exposure-sweep [--steps 50,100,..] [--trigger 0]
+    ./run.sh camera --exposure-sweep [--steps 50,100,..] [--trigger 0]
                                                  какую выдержку держит частота
-    python3 camera_tools.py --gain-sweep [--steps ..]   подбор усиления
-    python3 camera_tools.py --black-sweep        подбор уровня чёрного (объектив закрыт)
-    python3 camera_tools.py --sensitivity-sweep  какие 8 бит из 12
-    python3 camera_tools.py --color-info         настройки цвета камеры и чёрное
-    python3 camera_tools.py --dark               чёрное по пикселям -> dark.npy
-    python3 camera_tools.py --flat [--target 156]   выравнивание -> flat.npy
+    ./run.sh camera --gain-sweep [--steps ..]   подбор усиления
+    ./run.sh camera --black-sweep        подбор уровня чёрного (объектив закрыт)
+    ./run.sh camera --sensitivity-sweep  какие 8 бит из 12
+    ./run.sh camera --color-info         настройки цвета камеры и чёрное
+    ./run.sh camera --dark               чёрное по пикселям -> dark.npy
+    ./run.sh camera --flat [--target 156]   выравнивание -> flat.npy
 
 Старые вызовы через line_camera.py с этими ключами тоже работают.
 Рабочие параметры (выдержка, частота, порог и прочее) берутся из
@@ -35,6 +35,7 @@ import cv2
 import numpy as np
 
 import line_camera as lc
+from valve_config import HERE
 from line_camera import (
     DARK_FILE,
     EXPOSURE_MS,
@@ -201,7 +202,7 @@ def show_graph():
 def exposure_sweep():
     """
     Какую выдержку камера выдерживает при FIXED_RATE:
-        python3 camera_tools.py --exposure-sweep
+        ./run.sh camera --exposure-sweep
 
     Сервер остановить - камера одна. Для каждой выдержки снимается 300
     порций и меряется, как часто они на самом деле приходят. Если камера не
@@ -310,7 +311,7 @@ def exposure_sweep():
 
 def snapshot(seconds=3.0):
     """
-    Что видит камера, без детекции: python3 camera_tools.py --snap [секунд]
+    Что видит камера, без детекции: ./run.sh camera --snap [секунд]
 
     Сервер остановить. Камера снимает фон (лента пустая), затем по Enter
     пишет seconds секунд - в это время бросьте несколько предметов. Из
@@ -432,7 +433,7 @@ def snapshot(seconds=3.0):
     out = rows[a:a + 1024]
     mask = np.zeros(out.shape[:2], np.uint8)
     mask[:, X0:X1] = (dm[a:a + 1024] > TH) * 255
-    here = os.path.dirname(os.path.abspath(__file__))
+    here = HERE
     if MEDIAN_KERNEL > 1:
         cv2.imwrite(os.path.join(here, "snap_raw.png"), out)
         out = cv2.medianBlur(np.ascontiguousarray(out), MEDIAN_KERNEL)
@@ -457,7 +458,7 @@ def _measure(ksj, buf, cam, n=60):
 
 def gain_sweep():
     """
-    Подбор усиления: python3 camera_tools.py --gain-sweep [--steps 40,60,..]
+    Подбор усиления: ./run.sh camera --gain-sweep [--steps 40,60,..]
 
     Сервер остановить, лента пустая, объектив открыт, выравнивание и прочие
     поправки на картинку не влияют - мерится сырое. Для каждого усиления
@@ -513,7 +514,7 @@ def gain_sweep():
 
 def black_sweep():
     """
-    Подбор уровня чёрного: python3 camera_tools.py --black-sweep
+    Подбор уровня чёрного: ./run.sh camera --black-sweep
 
     Сервер остановить, объектив ЗАКРЫТЬ. Для каждого значения уровня
     чёрного (одно на оба сегмента) меряется, что камера даёт в темноте.
@@ -557,7 +558,7 @@ def black_sweep():
 
 def sensitivity_sweep():
     """
-    Какие 8 бит из 12 брать: python3 camera_tools.py --sensitivity-sweep
+    Какие 8 бит из 12 брать: ./run.sh camera --sensitivity-sweep
 
     Сервер остановить, лента пустая, объектив открыт. Камера оцифровывает
     12 бит, а отдаёт 8; режим чувствительности выбирает, какие именно.
@@ -593,7 +594,7 @@ def sensitivity_sweep():
 
 def calibrate_dark():
     """
-    Чёрное камеры: python3 camera_tools.py --dark
+    Чёрное камеры: ./run.sh camera --dark
 
     Сервер остановить. Закрыть объектив крышкой (свет можно не трогать).
     По каждому столбцу, каналу и ряду сенсора - средний уровень. Потом
@@ -632,7 +633,7 @@ def calibrate_dark():
 
 def color_info():
     """
-    Что камера делает с цветом: python3 camera_tools.py --color-info
+    Что камера делает с цветом: ./run.sh camera --color-info
 
     Только читает настройки, ничего не меняет. Сервер остановить. Затем
     просит закрыть объектив (или выключить свет) и меряет уровень чёрного
@@ -714,7 +715,7 @@ def color_info():
 
 def calibrate_flat(target=None):
     """
-    Калибровка ровной яркости: python3 camera_tools.py --flat [--target 156]
+    Калибровка ровной яркости: ./run.sh camera --flat [--target 156]
 
     Сервер на это время остановить - камера одна. Под камерой - пустая
     ровная лента (серая или та, что стоит), без предметов и теней. Выдержку
@@ -882,7 +883,7 @@ def _save_camera_config(values):
 
 def calibrate():
     """
-    Вся калибровка одной командой: python3 camera_tools.py --calibrate
+    Вся калибровка одной командой: ./run.sh camera --calibrate
 
     Сервер остановить. Выдержка и частота - из line_camera.py, свет,
     диафрагма и фокус выставлены. Три подсказки:
@@ -989,8 +990,7 @@ def calibrate():
         done = cam.process(check)
         raw_prof = check.mean(axis=0)
         done_prof = done.astype(np.float32).mean(axis=0)
-        _profile_png(os.path.join(os.path.dirname(os.path.abspath(
-            __file__)), "calib.png"), raw_prof, done_prof, target)
+        _profile_png(os.path.join(HERE, "calib.png"), raw_prof, done_prof, target)
 
         band = done[:, X0:X1].astype(np.float32)
         colm = band.mean(axis=0)                            # столбцы, 3

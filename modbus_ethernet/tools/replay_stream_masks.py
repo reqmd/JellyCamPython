@@ -5,7 +5,6 @@ from pathlib import Path
 
 import numpy as np
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from stream_detector import _Track, _Tracker
 from cpp_tracker_backend import CppTracker
 

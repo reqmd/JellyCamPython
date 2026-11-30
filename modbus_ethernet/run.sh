@@ -28,12 +28,15 @@ export LD_LIBRARY_PATH="/opt/ksjapi/arm64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
 case "${1:-server}" in
     server)   exec "$PY" dsp_protocol.py "${@:2}" ;;
-    graph)    exec "$PY" camera_tools.py --graph ;;
-    camera)   exec "$PY" camera_tools.py ;;
-    selftest) exec "$PY" camera_tools.py --selftest ;;
+    graph)        exec "$PY" -m tools.camera_tools --graph "${@:2}" ;;
+    camera)       exec "$PY" -m tools.camera_tools "${@:2}" ;;
+    selftest)     exec "$PY" -m tools.camera_tools --selftest "${@:2}" ;;
+    bench)        exec "$PY" -m tools.bench_modules "${@:2}" ;;
+    replay-masks) exec "$PY" -m tools.replay_stream_masks "${@:2}" ;;
+    valve-test)   exec "$PY" -m tools.valve_camera_test "${@:2}" ;;
     *)
         echo "не знаю команды '$1'" >&2
-        echo "можно: server (по умолчанию), graph, camera, selftest" >&2
+        echo "можно: server (по умолчанию), graph, camera, selftest, bench, replay-masks, valve-test" >&2
         exit 1
         ;;
 esac
