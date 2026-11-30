@@ -15,12 +15,14 @@ import json
 import os
 import time
 
+from .paths import SERVER_DIR
+
 try:
     import yaml                      # необязательная зависимость
 except ImportError:
     yaml = None
 
-HERE = os.path.dirname(os.path.abspath(__file__))
+HERE = str(SERVER_DIR)
 
 CONFIG_JSON = os.path.join(HERE, "config.json")
 CONFIG_YAML = os.path.join(HERE, "config.yaml")

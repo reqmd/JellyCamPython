@@ -27,7 +27,7 @@ MODE="${1:-always}"
 
 # Адрес и порт берём из самого сервера, чтобы не держать их в двух местах.
 read -r ADDR PORT < <(cd "$DIR" && python3 -c \
-    'import re,sys; s=open("dsp_protocol.py").read();
+    'import re,sys; s=open("server/dsp_protocol.py").read();
 a=re.search(r"^IP_ADDRESS\s*=\s*[\x27\x22]([^\x27\x22]+)", s, re.M).group(1);
 p=re.search(r"^PORT\s*=\s*(\d+)", s, re.M).group(1); print(a, p)')
 

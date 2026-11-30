@@ -49,7 +49,7 @@ def report_slow_inferences(records, threshold, path):
 
 
 def capture(seconds):
-    import line_camera as lc
+    from server import line_camera as lc
     cam = lc.LineCamera()
     stats = defaultdict(list)
     failure = []
@@ -105,8 +105,8 @@ def capture(seconds):
 
 
 def replay(args):
-    import line_camera as lc
-    from stream_detector import make_stream_detector
+    from server import line_camera as lc
+    from server.stream_detector import make_stream_detector
     image = cv2.imread(str(args.image)) if args.image else None
     if args.image and image is None:
         raise ValueError(f"Не удалось прочитать {args.image}")
@@ -175,7 +175,7 @@ def replay(args):
         raise ValueError("Нет вырезок для измерения. Проверьте кадр, фон и ROI.")
     if args.module == 'cut':
         return
-    import sorter
+    from server import sorter
     sorter.CFG['npu_core'] = args.core
     model = sorter.Classifier()
     records = []

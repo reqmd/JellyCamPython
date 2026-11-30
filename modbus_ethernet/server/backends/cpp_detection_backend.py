@@ -2,7 +2,7 @@ import ctypes as ct
 
 import numpy as np
 
-from server_paths import CPP_BUILD_DIR
+from ..paths import CPP_BUILD_DIR
 
 
 class NativeDetection:

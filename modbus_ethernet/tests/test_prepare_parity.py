@@ -3,7 +3,7 @@
 import cv2
 import numpy as np
 
-from cpp_prepare_backend import CppPrepare
+from server.backends.cpp_prepare_backend import CppPrepare
 
 native=CppPrepare()
 rng=np.random.default_rng(19)

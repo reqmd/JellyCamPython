@@ -9,10 +9,10 @@ from contextlib import ExitStack
 
 import numpy as np
 
-import line_camera
-import sorter
-import valve_config
-import valves
+from server import line_camera
+from server import sorter
+from server import valve_config
+from server import valves
 
 
 BACKGROUND_BLOCKS = 64

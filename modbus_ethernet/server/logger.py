@@ -12,7 +12,9 @@ import sys
 import threading
 import time
 
-LOG_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
+from .paths import SERVER_DIR
+
+LOG_DIR = str(SERVER_DIR / "logs")
 LOG_KEEP_DAYS = 30
 LOG_QUEUE_SIZE = 8192
 

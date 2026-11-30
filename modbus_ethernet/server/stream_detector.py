@@ -227,7 +227,7 @@ def make_stream_detector(base, cfg):
         raise ValueError("processing.cut_backend: задайте python или cpp")
     center_timing = bool(cfg.get('CENTER_VALVE_TIMING', False))
     if cut_backend == 'cpp':
-        from cpp_cut_backend import CppCut
+        from .backends.cpp_cut_backend import CppCut
         cpp_cut = CppCut(with_centroids=center_timing,
                          prepare_npu=bool(cfg.get('CUT_PREPARE_NPU', False)))
     else:
@@ -274,11 +274,11 @@ def make_stream_detector(base, cfg):
             super().__init__(full_bg, piece_rows, bg_rows)
             self.native_detection = None
             if detection_backend == 'cpp':
-                from cpp_detection_backend import NativeDetection
+                from .backends.cpp_detection_backend import NativeDetection
                 self.native_detection = NativeDetection()
             tracker_type = _Tracker
             if tracker_backend == 'cpp':
-                from cpp_tracker_backend import CppTracker
+                from .backends.cpp_tracker_backend import CppTracker
                 tracker_type = CppTracker
             self._max_track_rows = self.buf_pieces * self.H - 2 * halo - self.H
             self.stream_assembly_limit_rows = None
@@ -342,7 +342,7 @@ def make_stream_detector(base, cfg):
                     feed_mode = 'block' if tracker_batch and self.H <= 256 else 'row'
                     print(f'  STREAM: TRACKER_FEED={feed_mode} | строк в блоке={self.H}', flush=True)
                 if capture_blocks:
-                    from stream_mask_capture import MaskCapture
+                    from .stream_mask_capture import MaskCapture
                     self._mask_capture = MaskCapture(
                         capture_dir, capture_blocks, x0=x0, x1=x1, gap=gap,
                         link=link, min_run=min_run,

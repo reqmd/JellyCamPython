@@ -5,7 +5,7 @@ from time import perf_counter_ns
 
 import numpy as np
 
-from server_paths import CPP_BUILD_DIR
+from ..paths import CPP_BUILD_DIR
 
 
 class _Item(C.Structure):

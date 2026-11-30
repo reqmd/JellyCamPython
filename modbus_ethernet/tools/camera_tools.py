@@ -34,9 +34,9 @@ from ctypes import byref, c_float, c_int, create_string_buffer
 import cv2
 import numpy as np
 
-import line_camera as lc
-from valve_config import HERE
-from line_camera import (
+from server import line_camera as lc
+from server.valve_config import HERE
+from server.line_camera import (
     DARK_FILE,
     EXPOSURE_MS,
     FIXED_RATE,
@@ -861,7 +861,7 @@ def _save_camera_config(values):
     """Записать найденное в раздел camera файла config.json."""
     import json
     import shutil
-    from valve_config import CONFIG_JSON, CONFIG_YAML
+    from server.valve_config import CONFIG_JSON, CONFIG_YAML
     if os.path.exists(CONFIG_YAML):
         print(f"\nесть {CONFIG_YAML} - его я не переписываю (там ваши "
               f"комментарии). Перенесите в раздел camera:")

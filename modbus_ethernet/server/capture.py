@@ -31,7 +31,7 @@ import time
 import cv2
 import numpy as np
 
-from valve_config import HERE, REGISTERS
+from .valve_config import HERE, REGISTERS
 
 # --------------------------------------------------------------------------
 # Режим съёмки
@@ -91,7 +91,7 @@ def prepare():
     перестанет отвечать приложению.
     """
     if MODE == MODE_LINE_CAMERA:
-        import line_camera
+        from . import line_camera
         print("режим съёмки: 2 - линейная камера, запускаю её в фоне")
         line_camera.begin()
     else:
@@ -110,14 +110,14 @@ def graph_lines():
     """
     if MODE != MODE_LINE_CAMERA:
         return None, None
-    import line_camera
+    from . import line_camera
     return line_camera.live_graph(), line_camera.average_graph()
 
 
 def _frame_from_camera():
     """Снятый объект с камеры, BGR. None, если предмет ещё не проехал."""
     global _fallback_warned
-    import line_camera
+    from . import line_camera
 
     if line_camera.failed():
         if not FALLBACK_TO_FILE:
@@ -176,7 +176,7 @@ def on_write(start, values):
     global _busy_since
 
     if start <= COMMAND_REG < start + len(values):
-        import sorter                   # здесь, чтобы не было кольца импортов
+        from . import sorter                   # здесь, чтобы не было кольца импортов
         # Регистр 1 = 2 стартует и съёмку, и сортировку. Если стартовала
         # сортировка, про съёмку не пишем - метки 65278 не будет.
         if values[COMMAND_REG - start] == COMMAND_CAPTURE \
@@ -190,7 +190,7 @@ def on_write(start, values):
             _busy_since = time.monotonic()
             _waiting_reported = 0.0
             if MODE == MODE_LINE_CAMERA:
-                import line_camera
+                from . import line_camera
                 line_camera.arm()       # годится только предмет, снятый после
                 print(f"  съёмка начата, жду предмет "
                       f"(камера: {line_camera.status()})")
@@ -220,7 +220,7 @@ def status_value() -> int:
                 waited = time.monotonic() - _busy_since
                 if waited - _waiting_reported >= WAIT_REPORT_SEC:
                     _waiting_reported = waited
-                    import line_camera
+                    from . import line_camera
                     print(f"  жду предмет {waited:.0f} с, "
                           f"камера: {line_camera.status()}")
                 return BUSY_VALUE

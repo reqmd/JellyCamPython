@@ -2,8 +2,8 @@
 
 import numpy as np
 
-from stream_detector import _Tracker, _Track
-from cpp_tracker_backend import CppTracker
+from server.stream_detector import _Tracker, _Track
+from server.backends.cpp_tracker_backend import CppTracker
 
 
 def compare(seed):

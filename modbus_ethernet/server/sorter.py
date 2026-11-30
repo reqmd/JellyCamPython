@@ -46,10 +46,10 @@ import time
 import cv2
 import numpy as np
 
-import valves
-from gc_monitor import SessionGC, rss_mib
-import diagnostic_capture as diag
-from valve_config import (CONFIG, HERE, REGISTERS, VALVE_BASE,
+from . import valves
+from .gc_monitor import SessionGC, rss_mib
+from . import diagnostic_capture as diag
+from .valve_config import (CONFIG, HERE, REGISTERS, VALVE_BASE,
                           VALVE_COUNT_REG)
 
 # --------------------------------------------------------------------------
@@ -254,7 +254,7 @@ class Classifier:
             if self.rknn.init_runtime(core_mask=cores[core_id]) != 0:
                 raise RuntimeError("init_runtime не запустил NPU")
         elif self.backend == "cpp":
-            from cpp_rknn_backend import CppRKNN
+            from .backends.cpp_rknn_backend import CppRKNN
             self.rknn = CppRKNN(model, core_id)
             if self.rknn.input_bytes != self.height * self.width * 3:
                 raise RuntimeError("размер входа C++ RKNN не совпадает с models.yaml")
@@ -264,7 +264,7 @@ class Classifier:
             raise ValueError("sorting.npu_backend: используйте 'python' или 'cpp'")
         self.prepare_backend = str((CFG.get('npu_prepare_backend') or 'python')).lower()
         if self.prepare_backend == 'cpp':
-            from cpp_prepare_backend import CppPrepare
+            from .backends.cpp_prepare_backend import CppPrepare
             self.cpp_prepare = CppPrepare()
         elif self.prepare_backend != 'python':
             raise ValueError("sorting.npu_prepare_backend: задайте python или cpp")
@@ -425,7 +425,7 @@ def object_position(obj):
     где предмет на снимке, который видит приложение: столбцы, центр и
     доля ширины слева направо, и куда он ушёл после инверсии.
     """
-    import capture
+    from . import capture
     x0, x1 = obj["x0"], obj["x1"]
     c = (x0 + x1) / 2
     width = getattr(capture, "WIDTH", 2048) or 2048
@@ -748,7 +748,7 @@ def _check_layout(zones):
         print("сортировка: ВНИМАНИЕ - координат клапанов нет, отбивать "
               "нечем. Пришлите раскладку из приложения")
         return
-    import line_camera
+    from . import line_camera
     pts, source = _valve_points()
     xs = sorted(x for x, _ in pts)
     step = (xs[-1] - xs[0]) / (n - 1) if n > 1 else 0
@@ -779,13 +779,13 @@ def _check_layout(zones):
 
 def _start():
     global _active, _session, _saved, _started_at, _camera_base, _pipeline_previous, _logger_base, _summary_at, _stats, _total
-    import capture
-    import line_camera
+    from . import capture
+    from . import line_camera
     if capture.MODE != capture.MODE_LINE_CAMERA:
         print("сортировка: не запущена - в capture.py режим съёмки не "
               "линейная камера (MODE = 1, картинка с диска)")
         return
-    import logger
+    from . import logger
     with _lock:
         if len(_ready_cores) != len(NPU_CORES):
             print(f"сортировка: старт отложен, прогреты ядра {sorted(_ready_cores)} "
@@ -874,8 +874,8 @@ def _start():
 
 def _stop(why):
     global _active
-    import line_camera
-    import logger
+    from . import line_camera
+    from . import logger
     with _lock:
         if not _active:
             return
@@ -1272,7 +1272,7 @@ def _worker(core):
 def _summary_worker():
     """Статистика отдельно от NPU: percentile не задерживает следующий crop."""
     global _summary_at, _stats, _pipeline_previous
-    import line_camera
+    from . import line_camera
     while True:
         time.sleep(min(.25, SUMMARY_SEC))
         diag.poll_manual()

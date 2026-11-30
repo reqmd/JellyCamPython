@@ -7,7 +7,7 @@ import math
 import cv2
 import numpy as np
 
-from stream_detector import _Track, make_stream_detector
+from server.stream_detector import _Track, make_stream_detector
 
 
 class Base:

@@ -10,7 +10,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from valve_config import CONFIG, HERE
+from .valve_config import CONFIG, HERE
 
 CFG = dict(enabled=False, directory='diagnostics', pre_ms=80, post_ms=220,
            max_ms=500, max_fragments=24, max_memory_mb=384,
