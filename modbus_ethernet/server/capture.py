@@ -25,13 +25,13 @@ R,G,B,R,G,B,... Старший байт - первый, младший - сле�
     2 - линейная камера: ждём, пока мимо проедет предмет, и снимаем его
 """
 
-import os
 import time
 
 import cv2
 import numpy as np
 
-from .valve_config import HERE, REGISTERS
+from .paths import SERVER_DIR, STATE_DIR, existing_file
+from .valve_config import REGISTERS
 
 # --------------------------------------------------------------------------
 # Режим съёмки
@@ -52,7 +52,7 @@ STATUS_REG = 401999      # приложение пишет сюда метку �
 BUSY_VALUE = 65278       # метка "съёмка идёт"
 PHOTO_BASE = 402000      # с этого регистра идёт упакованное изображение
 
-IMAGE_FILE = os.path.join(HERE, "capture.png")
+IMAGE_FILE = STATE_DIR / "capture.png"
 WIDTH = 2048             # ширина строки в пикселях
 CHANNELS = 3             # R, G, B
 MAX_HEIGHT = 4096        # потолок высоты снимка
@@ -73,9 +73,10 @@ _waiting_reported = 0.0   # когда последний раз сообщал�
 
 def _frame_from_file():
     """Картинка с диска, BGR."""
-    img = cv2.imread(IMAGE_FILE, cv2.IMREAD_COLOR)
+    path = existing_file(IMAGE_FILE, SERVER_DIR / IMAGE_FILE.name)
+    img = cv2.imread(str(path), cv2.IMREAD_COLOR)
     if img is None:
-        print(f"  не читается {IMAGE_FILE}")
+        print(f"  не читается {path}")
     return img
 
 
@@ -95,8 +96,9 @@ def prepare():
         print("режим съёмки: 2 - линейная камера, запускаю её в фоне")
         line_camera.begin()
     else:
-        ok = os.path.exists(IMAGE_FILE)
-        print(f"режим съёмки: 1 - картинка с диска {IMAGE_FILE}"
+        path = existing_file(IMAGE_FILE, SERVER_DIR / IMAGE_FILE.name)
+        ok = path.is_file()
+        print(f"режим съёмки: 1 - картинка с диска {path}"
               f"{'' if ok else '  <- ФАЙЛА НЕТ, снимать будет нечего'}")
 
 

@@ -11,6 +11,8 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from server.paths import SNAPSHOT_DIR, existing_file
+
 clock = time.perf_counter_ns
 
 
@@ -107,6 +109,10 @@ def capture(seconds):
 def replay(args):
     from server import line_camera as lc
     from server.stream_detector import make_stream_detector
+    if args.image and args.image.parent == Path("."):
+        args.image = existing_file(args.image, SNAPSHOT_DIR / args.image.name)
+    if args.background == Path("background.npy"):
+        args.background = existing_file(args.background, lc.calibration_input(lc.BG_FILE))
     image = cv2.imread(str(args.image)) if args.image else None
     if args.image and image is None:
         raise ValueError(f"Не удалось прочитать {args.image}")

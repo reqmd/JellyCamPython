@@ -42,6 +42,15 @@ modbus_ethernet/warmup/
 
 
 
+# Data from the running machine
+/modbus_ethernet/state/
+/modbus_ethernet/runs/
+/modbus_ethernet/valves.json
+/modbus_ethernet/background_rows.npy
+/modbus_ethernet/diagnostics/
+/modbus_ethernet/mask_captures/
+/modbus_ethernet/capture.png
+
 # Python and native build artifacts
 __pycache__/
 *.py[cod]

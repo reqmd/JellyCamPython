@@ -117,14 +117,14 @@ python3 -m tests.test_cut_parity
 запишутся подряд, включая пустые порции. Запись ограничена одной сессией;
 если сортировка закончится раньше, сохранятся уже собранные порции. Разрывы
 камеры помечаются сбросом состояния. По достижении лимита архив сохраняется
-в отдельном потоке в `modbus_ethernet/mask_captures/stream_masks_*.npz`.
+в отдельном потоке в `modbus_ethernet/runs/mask_captures/stream_masks_*.npz`.
 Это диагностический запуск: упаковка масок и сохранение архива добавляют
 нагрузку, поэтому его времена нельзя использовать как чистый бенчмарк.
 
 После сообщения `STREAM маски сохранены` запустите:
 
 ```bash
-./run.sh replay-masks mask_captures/stream_masks_YYYYMMDD_HHMMSS_ffffff.npz
+./run.sh replay-masks runs/mask_captures/stream_masks_YYYYMMDD_HHMMSS_ffffff.npz
 ```
 
 Скрипт сравнивает все завершённые треки по порядку, строкам, координатам,

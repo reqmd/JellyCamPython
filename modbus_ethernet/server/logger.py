@@ -12,9 +12,9 @@ import sys
 import threading
 import time
 
-from .paths import SERVER_DIR
+from .paths import RUNS_DIR
 
-LOG_DIR = str(SERVER_DIR / "logs")
+LOG_DIR = str(RUNS_DIR / "logs")
 LOG_KEEP_DAYS = 30
 LOG_QUEUE_SIZE = 8192
 

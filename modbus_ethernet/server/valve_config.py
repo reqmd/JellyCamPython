@@ -14,8 +14,9 @@
 import json
 import os
 import time
+from pathlib import Path
 
-from .paths import SERVER_DIR
+from .paths import SERVER_DIR, STATE_DIR, existing_file
 
 try:
     import yaml                      # необязательная зависимость
@@ -173,9 +174,12 @@ FOV_LEFT = CONFIG["defaults"]["fov_left"]
 FOV_RIGHT = CONFIG["defaults"]["fov_right"]
 VALVE_COUNT = CONFIG["defaults"]["valve_count"]
 
-# Куда сохраняется конфигурация клапанов, присланная приложением.
-# Файл читается при запуске, поэтому настройки переживают перезапуск сервера.
-VALVE_FILE = os.path.join(HERE, CONFIG["storage"]["valve_file"])
+# Координаты, обновляемые из HMI, хранятся отдельно от исходников.
+DEFAULT_VALVE_FILE = STATE_DIR / "valves.json"
+INITIAL_VALVE_FILE = SERVER_DIR / "defaults" / "valves.json"
+_configured_valve_file = Path(CONFIG["storage"]["valve_file"])
+VALVE_FILE = (DEFAULT_VALVE_FILE if _configured_valve_file == Path("valves.json")
+              else SERVER_DIR / _configured_valve_file)
 
 
 # --------------------------------------------------------------------------
@@ -229,7 +233,7 @@ def clamp_u16(value: int) -> int:
 
 
 def save_valves(count, coords, left, right):
-    """Сохраняет конфигурацию клапанов рядом со скриптом."""
+    """Сохраняет координаты, полученные от HMI."""
     data = {
         "updated": time.strftime("%Y-%m-%d %H:%M:%S"),
         "valve_count": count,
@@ -237,11 +241,13 @@ def save_valves(count, coords, left, right):
         "fov_left": left,
         "fov_right": right,
     }
-    tmp = VALVE_FILE + ".tmp"
+    path = Path(VALVE_FILE)
+    tmp = path.with_name(path.name + ".tmp")
     try:
+        path.parent.mkdir(parents=True, exist_ok=True)
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
-        os.replace(tmp, VALVE_FILE)          # замена одним движением
+        os.replace(tmp, path)          # замена одним движением
         print(f"  конфигурация сохранена в {VALVE_FILE}")
     except OSError as e:
         print(f"  не удалось сохранить {VALVE_FILE}: {e}")
@@ -249,22 +255,25 @@ def save_valves(count, coords, left, right):
 
 def load_valves():
     """Читает сохранённую конфигурацию клапанов при запуске, если файл есть."""
-    if not os.path.exists(VALVE_FILE):
+    path = Path(VALVE_FILE)
+    if path == DEFAULT_VALVE_FILE:
+        path = existing_file(path, SERVER_DIR / "valves.json", INITIAL_VALVE_FILE)
+    if not path.is_file():
         return False
     try:
-        with open(VALVE_FILE, encoding="utf-8") as f:
+        with path.open(encoding="utf-8") as f:
             data = json.load(f)
         coords = [int(c) for c in data["coords"]]
         count = int(data["valve_count"])
     except (OSError, ValueError, KeyError, TypeError) as e:
-        print(f"файл {VALVE_FILE} повреждён, беру настройки по умолчанию: {e}")
+        print(f"файл {path} повреждён, беру настройки по умолчанию: {e}")
         return False
 
     if not 1 <= count <= VALVE_MAX or len(coords) != count:
-        print(f"файл {VALVE_FILE} противоречив, беру настройки по умолчанию")
+        print(f"файл {path} противоречив, беру настройки по умолчанию")
         return False
 
-    apply_valves(count, coords, announce="восстановлено из файла")
+    apply_valves(count, coords, announce=f"восстановлено из {path}")
     return True
 
 

@@ -10,7 +10,8 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from .valve_config import CONFIG, HERE
+from .paths import run_directory
+from .valve_config import CONFIG
 
 CFG = dict(enabled=False, directory='diagnostics', pre_ms=80, post_ms=220,
            max_ms=500, max_fragments=24, max_memory_mb=384,
@@ -213,9 +214,7 @@ class Recorder:
             fragments = self.fragments
             if self.fragment is not None:
                 self.fragment['ended_by_stop'] = True
-        root = Path(self.cfg['directory'])
-        if not root.is_absolute():
-            root = Path(HERE) / root
+        root = run_directory(self.cfg['directory'], 'diagnostics')
         root = root / f'{self.wall}_s{self.session}_{self.stamp%1000000000:09d}'
         root.mkdir(parents=True, exist_ok=False)
         np.save(root/'background.npy', self.bg)

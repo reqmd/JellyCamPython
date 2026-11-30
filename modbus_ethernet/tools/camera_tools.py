@@ -35,7 +35,7 @@ import cv2
 import numpy as np
 
 from server import line_camera as lc
-from server.valve_config import HERE
+from server.paths import CALIBRATION_DIR, SNAPSHOT_DIR, calibration_input
 from server.line_camera import (
     DARK_FILE,
     EXPOSURE_MS,
@@ -433,7 +433,8 @@ def snapshot(seconds=3.0):
     out = rows[a:a + 1024]
     mask = np.zeros(out.shape[:2], np.uint8)
     mask[:, X0:X1] = (dm[a:a + 1024] > TH) * 255
-    here = HERE
+    SNAPSHOT_DIR.mkdir(parents=True, exist_ok=True)
+    here = SNAPSHOT_DIR
     if MEDIAN_KERNEL > 1:
         cv2.imwrite(os.path.join(here, "snap_raw.png"), out)
         out = cv2.medianBlur(np.ascontiguousarray(out), MEDIAN_KERNEL)
@@ -441,7 +442,7 @@ def snapshot(seconds=3.0):
     cv2.imwrite(os.path.join(here, "snap_mask.png"), mask)
     print(f"сохранены snap.png (с медианой {MEDIAN_KERNEL}, как снимок в "
           f"приложении), snap_raw.png (без неё) и snap_mask.png "
-          f"(строки {a}..{a + 1024})")
+          f"в {here} (строки {a}..{a + 1024})")
 
 
 def _measure(ksj, buf, cam, n=60):
@@ -615,6 +616,7 @@ def calibrate_dark():
     stop()
     stack = np.concatenate(pieces).astype(np.float32)
     dark = np.stack([stack[0::2].mean(axis=0), stack[1::2].mean(axis=0)])
+    CALIBRATION_DIR.mkdir(parents=True, exist_ok=True)
     np.save(DARK_FILE, dark.astype(np.float32))
     band = stack[:, X0:X1].reshape(-1, 3)
     print(f"\nсохранено {DARK_FILE}")
@@ -756,10 +758,11 @@ def calibrate_flat(target=None):
     stack = np.concatenate(pieces[::2])                  # сырые строки
     rows = [stack[0::2], stack[1::2]]
     raws = [np.median(r_, axis=0).astype(np.float32) for r_ in rows]
-    if cfg.get("dark_subtract") and os.path.exists(DARK_FILE):
+    dark_file = calibration_input(DARK_FILE)
+    if cfg.get("dark_subtract") and dark_file.is_file():
         # Выравнивание считается по ленте за вычетом чёрного - так же,
         # как оно потом применяется к порциям.
-        dark = np.load(DARK_FILE).astype(np.float32)
+        dark = np.load(dark_file).astype(np.float32)
         raws = [np.maximum(raw_ - dark[i], 0) for i, raw_ in enumerate(raws)]
         print("чёрное вычтено (dark.npy)")
     gains = []
@@ -772,6 +775,7 @@ def calibrate_flat(target=None):
         g[level < 8] = 1.0          # за краями ленты темноту не усиливаем
         gains.append(np.clip(g, 1 / top, top).astype(np.float32))
     gain = np.stack(gains)                               # 2, 2048, 3
+    CALIBRATION_DIR.mkdir(parents=True, exist_ok=True)
     np.save(FLAT_FILE, gain)
 
     raw = (raws[0] + raws[1]) / 2
@@ -963,6 +967,7 @@ def calibrate():
         set_black(black)
         d = _grab(ksj, buf, cam, FLAT_PIECES).astype(np.float32)
         dark = np.stack([d[0::2].mean(axis=0), d[1::2].mean(axis=0)])
+        CALIBRATION_DIR.mkdir(parents=True, exist_ok=True)
         np.save(lc.DARK_FILE, dark)
         dm = dark[:, X0:X1].mean(axis=(0, 1))
         print(f"  уровень чёрного {black}, чёрное B G R "
@@ -990,7 +995,8 @@ def calibrate():
         done = cam.process(check)
         raw_prof = check.mean(axis=0)
         done_prof = done.astype(np.float32).mean(axis=0)
-        _profile_png(os.path.join(HERE, "calib.png"), raw_prof, done_prof, target)
+        SNAPSHOT_DIR.mkdir(parents=True, exist_ok=True)
+        _profile_png(str(SNAPSHOT_DIR / "calib.png"), raw_prof, done_prof, target)
 
         band = done[:, X0:X1].astype(np.float32)
         colm = band.mean(axis=0)                            # столбцы, 3
@@ -1023,7 +1029,7 @@ def calibrate():
     _save_camera_config({"gain": gain, "black_level": black,
                          "dark_subtract": True, "flat_field": True,
                          "flat_target": int(target) if target == int(target) else target})
-    print("график до/после - calib.png рядом со скриптом. Сервер можно "
+    print("график до/после — runs/snapshots/calib.png. Сервер можно "
           "запускать (лента пустая: фон пересоберётся сам)")
 
 
@@ -1073,6 +1079,7 @@ def main():
         time.sleep(0.1)
     if failed():
         raise SystemExit(1)
+    SNAPSHOT_DIR.mkdir(parents=True, exist_ok=True)
     print("жду предметы, Ctrl+C для выхода")
     arm()
     saved = 0
@@ -1080,8 +1087,8 @@ def main():
         while True:
             frame = take()
             if frame is not None:
-                name = "frame_%03d.png" % saved
-                cv2.imwrite(name, frame)
+                name = SNAPSHOT_DIR / f"frame_{saved:03d}.png"
+                cv2.imwrite(str(name), frame)
                 saved += 1
                 print(f"  сохранено {name}  [{status()}]")
             time.sleep(0.02)

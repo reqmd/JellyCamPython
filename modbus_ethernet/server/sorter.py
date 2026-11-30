@@ -39,6 +39,7 @@ import heapq
 import itertools
 import math
 import os
+from pathlib import Path
 import queue
 import threading
 import time
@@ -49,6 +50,7 @@ import numpy as np
 from . import valves
 from .gc_monitor import SessionGC, rss_mib
 from . import diagnostic_capture as diag
+from .paths import RUNS_DIR, SERVER_DIR, STATE_DIR, existing_file
 from .valve_config import (CONFIG, HERE, REGISTERS, VALVE_BASE,
                           VALVE_COUNT_REG)
 
@@ -290,9 +292,11 @@ class Classifier:
 
         crop_path = CFG["npu_warmup_crop"]
         if crop_path:
-            if not os.path.isabs(crop_path):
-                crop_path = os.path.join(HERE, crop_path)
-            crop = cv2.imread(crop_path, cv2.IMREAD_COLOR)
+            path = Path(crop_path)
+            crop_path = SERVER_DIR / path
+            if not path.is_absolute() and path.parts[:1] == ("warmup",):
+                crop_path = existing_file(STATE_DIR / path, crop_path)
+            crop = cv2.imread(str(crop_path), cv2.IMREAD_COLOR)
             if crop is None:
                 raise RuntimeError(f"не удалось прочитать вырезку прогрева: {crop_path}")
         else:
@@ -997,6 +1001,8 @@ def _save_crop(crop, name, conf, session):
         index = _saved
         _saved += 1
     d = CFG["save_dir"]
+    if Path(d) == Path("crops"):
+        d = RUNS_DIR / "crops"
     if not os.path.isabs(d):
         d = os.path.join(HERE, d)
     d = os.path.join(d, name)

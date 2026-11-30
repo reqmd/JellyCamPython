@@ -41,7 +41,7 @@ import cv2
 from . import diagnostic_capture as diag
 import numpy as np
 
-from .paths import SERVER_DIR
+from .paths import CALIBRATION_DIR, calibration_input
 
 if sys.platform == "win32":
     from ctypes import WinDLL
@@ -147,8 +147,7 @@ ROWS_PER_SEC = FIXED_RATE * SENSOR_ROWS
 # --------------------------------------------------------------------------
 
 BG_ROWS = 512               # строк пустого фона для калибровки
-BG_FILE = os.path.join(SERVER_DIR,
-                       "background.npy")
+BG_FILE = CALIBRATION_DIR / "background.npy"
 # Сами строки пустой ленты, а не только их медиана: ими заменяются соседи,
 # которые торчат за край кадра. Это настоящий фон с настоящим шумом.
 # Порядок строк в порции меняет и порядок строк фона, поэтому файл свой
@@ -163,15 +162,13 @@ BG_FILE = os.path.join(SERVER_DIR,
 # картинку. Коэффициенты снимаются по пустой ленте:
 #     ./run.sh camera --flat
 # и лежат в flat.npy. Включается в config: camera.flat_field.
-FLAT_FILE = os.path.join(SERVER_DIR,
-                         "flat.npy")
+FLAT_FILE = CALIBRATION_DIR / "flat.npy"
 FLAT_PIECES = 250               # порций на калибровку
 # Чёрное: что камера даёт при закрытом объективе, по столбцу и каналу.
 # Снимается ./run.sh camera --dark. Вычитается из каждой порции до
 # выравнивания: иначе коэффициент выравнивания умножает и смещение
 # чёрного, и тёмные предметы получают ложный оттенок.
-DARK_FILE = os.path.join(SERVER_DIR,
-                         "dark.npy")
+DARK_FILE = CALIBRATION_DIR / "dark.npy"
 FLAT_DEFAULTS = {
     "band": [],                 # полоса детектора [X0, X1]; пусто - из кода
     "median": None,             # ядро медианы (1, 3, 5); None - MEDIAN_KERNEL
@@ -219,9 +216,8 @@ def _band_from_config():
 _band_from_config()
 
 
-BG_ROWS_FILE = os.path.join(SERVER_DIR,
-                            "background_rows_flip.npy" if FLIP_PIECES
-                            else "background_rows.npy")
+BG_ROWS_FILE = CALIBRATION_DIR / ("background_rows_flip.npy" if FLIP_PIECES
+                                  else "background_rows.npy")
 
 # Построчный отбор. Строка считается занятой, если от фона отличается
 # больше MIN_ROW_PIXELS пикселей. Серия занятых строк прерывается, когда
@@ -1649,10 +1645,12 @@ class LineCamera:
         рассогласования ширины быть не может.
         """
         want = (self.width, self.channels)
-        if os.path.exists(BG_FILE):
-            bg = np.load(BG_FILE)
+        bg_file = calibration_input(BG_FILE)
+        bg_rows_file = bg_file.with_name(BG_ROWS_FILE.name)
+        if bg_file.is_file():
+            bg = np.load(bg_file)
             if bg.shape != want:
-                print(f"  фон в {BG_FILE} имеет форму {bg.shape}, "
+                print(f"  фон в {bg_file} имеет форму {bg.shape}, "
                       f"ожидалась {want}; пересобираю")
             else:
                 # Форма сошлась - проверяем, что фон ещё и похож на то, что
@@ -1665,20 +1663,20 @@ class LineCamera:
                 now = np.median(piece, axis=0).astype(np.int16)
                 diff = np.abs(now - bg.astype(np.int16))[X0:X1].mean()
                 if diff <= BG_MAX_DRIFT:
-                    print(f"  фон загружен из {BG_FILE} "
+                    print(f"  фон загружен из {bg_file} "
                           f"(расхождение {diff:.1f} уровня)")
                     self.bg_rows = None
-                    if os.path.exists(BG_ROWS_FILE):
-                        r = np.load(BG_ROWS_FILE)
+                    if bg_rows_file.is_file():
+                        r = np.load(bg_rows_file)
                         if r.ndim == 3 and r.shape[1:] == want:
                             self.bg_rows = r
                     if self.bg_rows is None:
-                        print(f"  строк фона ({os.path.basename(BG_ROWS_FILE)})"
+                        print(f"  строк фона ({bg_rows_file})"
                               f" нет - соседей буду заменять медианным "
                               f"фоном; чтобы были настоящие строки, удалите "
-                              f"{os.path.basename(BG_FILE)} и пересоберите")
+                              f"{bg_file} и пересоберите")
                     return bg.astype(np.uint8)
-                print(f"  фон из {BG_FILE} разошёлся с картинкой на "
+                print(f"  фон из {bg_file} разошёлся с картинкой на "
                       f"{diff:.1f} уровня (порог {BG_MAX_DRIFT}); пересобираю")
 
         print(f"  держите ленту пустой, собираю {BG_ROWS} строк фона...")
@@ -1693,6 +1691,7 @@ class LineCamera:
             rows += piece.shape[0]
         rows_bg = np.vstack(cal)[:BG_ROWS]
         bg = np.median(rows_bg, axis=0).astype(np.uint8)
+        CALIBRATION_DIR.mkdir(parents=True, exist_ok=True)
         np.save(BG_FILE, bg)
         np.save(BG_ROWS_FILE, rows_bg)
         self.bg_rows = rows_bg
@@ -1737,8 +1736,9 @@ class LineCamera:
         self.dark2 = self.ccm = None
         self._tiles = {}
         if cfg.get("dark_subtract"):
-            if os.path.exists(DARK_FILE):
-                dark = np.load(DARK_FILE)
+            dark_file = calibration_input(DARK_FILE)
+            if dark_file.is_file():
+                dark = np.load(dark_file)
                 self.dark2 = np.clip(np.round(dark), 0, 255).astype(np.uint8)
                 print(f"  вычитание чёрного включено: B G R "
                       + " ".join(f"{v:.1f}" for v in
@@ -1771,15 +1771,16 @@ class LineCamera:
             print("  выравнивание яркости по ширине выключено "
                   "(camera.flat_field)")
             return
-        if not os.path.exists(FLAT_FILE):
+        flat_file = calibration_input(FLAT_FILE)
+        if not flat_file.is_file():
             print(f"  выравнивание яркости ВКЛЮЧЕНО, но нет {FLAT_FILE} - "
                   f"снимите: ./run.sh camera --flat; пока без него")
             return
-        gain = np.load(FLAT_FILE).astype(np.float32)
+        gain = np.load(flat_file).astype(np.float32)
         if gain.ndim == 2:                  # старый файл: один на оба ряда
             gain = np.stack([gain, gain])
         if gain.shape[1:] != (self.width, self.channels):
-            print(f"  {FLAT_FILE}: форма {gain.shape}, а у камеры "
+            print(f"  {flat_file}: форма {gain.shape}, а у камеры "
                   f"{(self.width, self.channels)} - снимите заново; пока "
                   f"без выравнивания")
             return
@@ -1789,7 +1790,7 @@ class LineCamera:
         # от порции к порции не сбивается.
         self.flat2 = gain
         band = gain[:, X0:X1]
-        print(f"  выравнивание яркости включено ({os.path.basename(FLAT_FILE)}"
+        print(f"  выравнивание яркости включено ({flat_file}"
               f"): поправка в полосе от x{band.min():.2f} до "
               f"x{band.max():.2f}")
 

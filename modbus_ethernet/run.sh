@@ -34,9 +34,10 @@ case "${1:-server}" in
     bench)        exec "$PY" -m tools.bench_modules "${@:2}" ;;
     replay-masks) exec "$PY" -m tools.replay_stream_masks "${@:2}" ;;
     valve-test)   exec "$PY" -m tools.valve_camera_test "${@:2}" ;;
+    migrate-state) exec "$PY" -m tools.migrate_state "${@:2}" ;;
     *)
         echo "не знаю команды '$1'" >&2
-        echo "можно: server (по умолчанию), graph, camera, selftest, bench, replay-masks, valve-test" >&2
+        echo "можно: server (по умолчанию), graph, camera, selftest, bench, replay-masks, valve-test, migrate-state" >&2
         exit 1
         ;;
 esac

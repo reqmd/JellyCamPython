@@ -2,9 +2,7 @@
 import os
 import threading
 from datetime import datetime
-from pathlib import Path
-
-from .paths import SERVER_DIR
+from .paths import run_directory
 
 import numpy as np
 
@@ -12,8 +10,7 @@ import numpy as np
 class MaskCapture:
     def __init__(self, directory, max_blocks, *, x0, x1, gap, link, min_run,
                  max_rows, index):
-        directory = Path(directory)
-        self.directory = directory if directory.is_absolute() else SERVER_DIR / directory
+        self.directory = run_directory(directory, "mask_captures")
         self.max_blocks = min(60000, max(1, int(max_blocks)))
         self.meta = dict(version=1, x0=x0, x1=x1, gap=gap, link=link,
                          min_run=min_run, max_rows=max_rows, index=int(index))
