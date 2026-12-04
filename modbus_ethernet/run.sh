@@ -29,6 +29,7 @@ case "${1:-server}" in
     server)   exec "$PY" dsp_protocol.py "${@:2}" ;;
     graph)        exec "$PY" -m tools.camera_tools --graph "${@:2}" ;;
     camera)       exec "$PY" -m tools.camera_tools "${@:2}" ;;
+    camera-rate)  exec "$PY" -m tools.camera_rate "${@:2}" ;;
     selftest)     exec "$PY" -m tools.camera_tools --selftest "${@:2}" ;;
     bench)        exec "$PY" -m tools.bench_modules "${@:2}" ;;
     replay-masks) exec "$PY" -m tools.replay_stream_masks "${@:2}" ;;
@@ -36,7 +37,7 @@ case "${1:-server}" in
     migrate-state) exec "$PY" -m tools.migrate_state "${@:2}" ;;
     *)
         echo "не знаю команды '$1'" >&2
-        echo "можно: server (по умолчанию), graph, camera, selftest, bench, replay-masks, valve-test, migrate-state" >&2
+        echo "можно: server (по умолчанию), graph, camera, camera-rate, selftest, bench, replay-masks, valve-test, migrate-state" >&2
         exit 1
         ;;
 esac

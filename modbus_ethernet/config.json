@@ -25,9 +25,7 @@
     "valve_file": "valves.json"
   },
   "sorting": {
-    "reject_classes": [
-      "0"
-    ],
+    "reject_classes": ["0"],
     "mirror_x": true,
     "save_dir": "",
     "npu_warmup_calls": 0,
@@ -42,7 +40,7 @@
     "centroid_late_ms": 1.0
   },
   "camera": {
-    "flat_field": true,
+    "flat_field": false,
     "flat_target": 156,
     "flat_per_channel": true,
     "flat_max_gain": 16.0,
@@ -52,9 +50,15 @@
     ],
     "median": 3,
     "dark_subtract": false,
-    "ccm": null,
-    "gain": 200,
-    "black_level": null,
+    "ccm": [
+  [1.000, 0.000, 0.000],
+  [0.000, 0.880, 0.000],
+  [0.000, 0.000, 1.000]
+  ],
+    "gain": 225,
+    "gain_cycle_on_open": true,
+    "black_level": 32,
+    "sensitivity": 0,
     "capture_backend": "cpp"
   },
   "logging": {

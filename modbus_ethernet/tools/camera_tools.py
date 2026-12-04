@@ -15,7 +15,10 @@ line_camera.py, чтобы тот не разрастался. Сервер пр
     ./run.sh camera --exposure-sweep [--steps 50,100,..] [--trigger 0]
                                                  какую выдержку держит частота
     ./run.sh camera --gain-sweep [--steps ..]   подбор усиления
+                          [--compare-graph]   сравнить с данными графика
+    ./run.sh camera --startup-gain-check     состояние камеры сразу после открытия
     ./run.sh camera --black-sweep        подбор уровня чёрного (объектив закрыт)
+    ./run.sh camera --black-photos       сырые PNG на уровнях 0, 32, ..., 224, 255
     ./run.sh camera --sensitivity-sweep  какие 8 бит из 12
     ./run.sh camera --color-info         настройки цвета камеры и чёрное
     ./run.sh camera --dark               чёрное по пикселям -> dark.npy
@@ -461,49 +464,102 @@ def gain_sweep():
     """
     Подбор усиления: ./run.sh camera --gain-sweep [--steps 40,60,..]
 
-    Сервер остановить, лента пустая, объектив открыт, выравнивание и прочие
-    поправки на картинку не влияют - мерится сырое. Для каждого усиления
+    Сервер остановить, лента пустая, объектив открыт. Сырые данные
+    сравниваются с обработанной строкой при --compare-graph. Для каждого усиления
     (0..255, больше - ярче): яркость ленты в центре и у краёв, сколько
     пикселей в 255 и шум от строки к строке. Нужное - самое большое, при
     котором самый яркий канал в центре ещё не выше ~220 и в 255 почти
     ничего.
     """
-    cam = LineCamera()
-    cam.open()
-    ksj = cam.ksj
-    buf = create_string_buffer(cam.width * cam.height * cam.channels)
     steps = list(range(0, 256, 20)) + [255]
     if "--steps" in sys.argv:
         steps = [int(v) for v in
                  sys.argv[sys.argv.index("--steps") + 1].split(",")]
-    segs = c_int()
-    ksj.KSJ_AWAIBA_GetSegmentNum(IDX, byref(segs))
-    w = X1 - X0
-    print(f"выдержка {EXPOSURE_MS * 1000:.0f} мкс, частота {FIXED_RATE:.0f}")
-    print("усиление | центр B G R | края B G R | в 255, % | шум B G R")
+    if any(g < 0 or g > 255 for g in steps):
+        raise SystemExit("усиление в --steps должно быть в диапазоне 0..255")
+    compare_graph = "--compare-graph" in sys.argv
+
+    cam = LineCamera()
+    cam.open()
+    ksj = cam.ksj
     best = None
     try:
+        if compare_graph:
+            cam._load_flat()
+        segs = c_int()
+        rc = ksj.KSJ_AWAIBA_GetSegmentNum(IDX, byref(segs))
+        if rc < 0 or segs.value <= 0:
+            raise SystemExit(f"SDK не вернул сегменты сенсора (код {rc}, "
+                             f"сегментов {segs.value})")
+        exposure, rate = c_float(), c_float()
+        exposure_rc = ksj.KSJ_ExposureTimeGet(IDX, byref(exposure))
+        rate_rc = ksj.KSJ_GetFixedFrameRateEx(IDX, byref(rate))
+        actual_exposure = (f"{exposure.value * 1000:.1f} мкс" if exposure_rc >= 0
+                           else f"ошибка SDK {exposure_rc}")
+        actual_rate = (f"{rate.value:.0f}" if rate_rc >= 0
+                       else f"ошибка SDK {rate_rc}")
+        print(f"выдержка: запрошена {EXPOSURE_MS * 1000:.1f} мкс, SDK {actual_exposure}; "
+              f"частота: запрошена {FIXED_RATE:.0f}, SDK {actual_rate}")
+        print("Set/Get показаны по порядку сегментов; Get — код усиления как его вернул SDK")
+        print("усиление | Set | Get | центр B G R | края B G R | "
+              "в 255 B G R, % | шум B G R | ошибки захвата")
+
+        buf = create_string_buffer(cam.width * cam.height * cam.channels)
+        w = X1 - X0
         for g in steps:
-            for sg in range(segs.value):
-                ksj.KSJ_AWAIBA_SetGain(IDX, sg, _gain_to_sdk(g))
-            for _ in range(SKIP_PIECES):
-                ksj.KSJ_CaptureRgbData(IDX, buf)
+            codes = [ksj.KSJ_AWAIBA_SetGain(IDX, sg, _gain_to_sdk(g))
+                     for sg in range(segs.value)]
+            if any(code < 0 for code in codes):
+                print(f"{g:8d} | {codes} | SDK отклонил усиление, замер пропущен")
+                continue
             rows = []
-            for _ in range(60):
-                ksj.KSJ_CaptureRgbData(IDX, buf)
-                rows.append(np.frombuffer(buf, np.uint8).reshape(
-                    cam.height, cam.width, cam.channels)[:, X0:X1].copy())
-            st = np.concatenate(rows).astype(np.float32)
-            centre = st[:, w // 3:2 * w // 3].mean(axis=(0, 1))
+            failures = {}
+            for i in range(SKIP_PIECES + 60):
+                rc = ksj.KSJ_CaptureRgbData(IDX, buf)
+                if rc < 0:
+                    failures[rc] = failures.get(rc, 0) + 1
+                    continue
+                if i >= SKIP_PIECES:
+                    raw = np.frombuffer(buf, np.uint8).reshape(
+                        cam.height, cam.width, cam.channels)
+                    if compare_graph:
+                        rows.append((raw[::-1] if lc.FLIP_PIECES else raw).copy())
+                    else:
+                        rows.append(raw[:, X0:X1].copy())
+
+            reported = []
+            read_failed = False
+            for sg in range(segs.value):
+                value = c_int()
+                rc = ksj.KSJ_AWAIBA_GetGain(IDX, sg, byref(value))
+                read_failed |= rc < 0
+                reported.append(value.value if rc >= 0 else f"ошибка {rc}")
+            if not rows:
+                print(f"{g:8d} | {codes} | {reported} | нет кадров, ошибки {failures}")
+                continue
+            captured = np.concatenate(rows)
+            st = captured[:, X0:X1] if compare_graph else captured
+            middle = slice(w // 3, 2 * w // 3)
+            centre = st[:, middle].mean(axis=(0, 1))
             edges = np.concatenate([st[:, :w // 10], st[:, -w // 10:]],
                                    axis=1).mean(axis=(0, 1))
-            sat = (st >= 255).mean() * 100
+            sat = (st == 255).mean(axis=(0, 1)) * 100
             noise = st[0::2].std(axis=0).mean(axis=0)
-            print(f"{g:8d} | " + " ".join(f"{v:3.0f}" for v in centre)
-                  + " | " + " ".join(f"{v:3.0f}" for v in edges)
-                  + f" | {sat:8.1f} | "
-                  + " ".join(f"{v:4.1f}" for v in noise))
-            if centre.max() <= 220 and sat < 1 and (best is None or g > best):
+            print(f"{g:8d} | {codes} | {reported} | "
+                  + " ".join(f"{v:3.0f}" for v in centre) + " | "
+                  + " ".join(f"{v:3.0f}" for v in edges) + " | "
+                  + " ".join(f"{v:5.1f}" for v in sat) + " | "
+                  + " ".join(f"{v:4.1f}" for v in noise) + f" | {failures}")
+            if compare_graph:
+                corrected = cam.process(captured)[:, X0:X1]
+                graph_centre = corrected[:, middle].mean(axis=(0, 1))
+                graph_sat = (corrected == 255).mean(axis=(0, 1)) * 100
+                print("         для графика до масштабирования: центр B G R "
+                      + " ".join(f"{v:3.0f}" for v in graph_centre)
+                      + " | в 255 B G R, % "
+                      + " ".join(f"{v:5.1f}" for v in graph_sat))
+            if (not failures and not read_failed and centre.max() <= 220
+                    and sat.max() < 1 and (best is None or g > best)):
                 best = g
     finally:
         cam.close()
@@ -511,6 +567,86 @@ def gain_sweep():
         print(f"\nсамое большое усиление без пересвета: {best}. В config.json, "
               f"раздел camera: \"gain\": {best}. Затем заново --black-sweep, "
               f"--dark и --flat")
+
+
+def startup_gain_check():
+    """Посмотреть сырой сигнал после открытия, повторной записи и смены gain."""
+    cam = LineCamera()
+    cam.open()
+    ksj = cam.ksj
+    try:
+        segs = c_int()
+        rc = ksj.KSJ_AWAIBA_GetSegmentNum(IDX, byref(segs))
+        if rc < 0 or segs.value <= 0:
+            raise SystemExit(f"SDK не вернул сегменты сенсора (код {rc})")
+        configured = _flat_settings().get("gain")
+        gain = _gain_to_sdk(GAIN if configured is None else configured)
+        shape = (cam.height, cam.width, cam.channels)
+        native = cam.native_capture
+        buf = None if native else create_string_buffer(int(np.prod(shape)))
+        w = X1 - X0
+
+        def read(fn):
+            if fn is None:
+                return "нет в SDK"
+            codes = []
+            for segment in range(segs.value):
+                value = c_int()
+                rc = fn(IDX, segment, byref(value))
+                codes.append(value.value if rc >= 0 else f"ошибка {rc}")
+            return codes
+
+        def measure(label, windows):
+            started = time.perf_counter()
+            for end in windows:
+                rows = []
+                errors = {}
+                samples = 0
+                while not samples or time.perf_counter() - started < end:
+                    if native:
+                        rc, frame = native.acquire(IDX, shape)
+                    else:
+                        rc = ksj.KSJ_CaptureRgbData(IDX, buf)
+                        frame = np.frombuffer(buf, np.uint8).reshape(shape)
+                    samples += 1
+                    if rc < 0:
+                        errors[rc] = errors.get(rc, 0) + 1
+                    else:
+                        rows.append(frame[:, X0:X1].copy())
+                elapsed = (time.perf_counter() - started) * 1000
+                if rows:
+                    roi = np.concatenate(rows)
+                    centre = roi[:, w // 3:2 * w // 3].mean(axis=(0, 1))
+                    saturation = (roi == 255).mean(axis=(0, 1)) * 100
+                    stats = ("B G R " + " ".join(f"{v:.1f}" for v in centre)
+                             + " | в 255, % " + " ".join(f"{v:.1f}" for v in saturation))
+                else:
+                    stats = "нет успешных кадров"
+                print(f"{label} +{elapsed:.0f} мс | {stats} "
+                      f"| порций {len(rows)}/{samples}, ошибки {errors}")
+
+            gets = read(getattr(ksj, "KSJ_AWAIBA_GetGain", None))
+            black = read(getattr(ksj, "KSJ_AWAIBA_GetBlackLevel", None))
+            exposure = c_float()
+            rc = ksj.KSJ_ExposureTimeGet(IDX, byref(exposure))
+            actual = f"{exposure.value * 1000:.1f} мкс" if rc >= 0 else f"ошибка {rc}"
+            print(f"  {label}: Get gain={gets}, Get black_level={black}, "
+                  f"выдержка SDK={actual}")
+
+        print("Сырые кадры на пустой ленте. Коррекции изображения отключены.")
+        measure("Старт без дополнительного SetGain", (0.03, 0.10, 0.30, 1.0))
+        probe_gain = 255 if gain < 255 else 0
+        for label, requested in (("Повтор того же gain", gain),
+                                 ("Смена gain", probe_gain),
+                                 ("Возврат gain", gain)):
+            codes = [ksj.KSJ_AWAIBA_SetGain(IDX, sg, requested)
+                     for sg in range(segs.value)]
+            print(f"{label}: задано {requested}, Set={codes}")
+            if any(rc < 0 for rc in codes):
+                raise SystemExit("SDK отклонил SetGain")
+            measure(label, (0.03, 0.25))
+    finally:
+        cam.close()
 
 
 def black_sweep():
@@ -555,6 +691,84 @@ def black_sweep():
     else:
         print("\nни одно значение не дало чёрное 4-15 без нулей - пришлите "
               "таблицу")
+
+
+def black_photos():
+    """Снять одинаковую сцену при разных кодах чёрного, прямо из KSJ SDK."""
+    cam = LineCamera()
+    try:
+        cam.open()
+        ksj = cam.ksj
+        if cam.channels != 3 or not 0 <= X0 < X1 <= cam.width:
+            raise lc.CameraError("Для снимков нужен BGR-кадр с рабочей полосой внутри кадра")
+        segments = c_int()
+        rc = ksj.KSJ_AWAIBA_GetSegmentNum(IDX, byref(segments))
+        if rc != 0 or segments.value <= 0:
+            raise lc.CameraError(f"Не удалось прочитать сегменты (код SDK {rc})")
+
+        def read_levels():
+            levels = []
+            for segment in range(segments.value):
+                value = c_int()
+                rc = ksj.KSJ_AWAIBA_GetBlackLevel(IDX, segment, byref(value))
+                if rc != 0:
+                    raise lc.CameraError(f"Чтение уровня чёрного, сегмент {segment}: код SDK {rc}")
+                levels.append(value.value)
+            return levels
+
+        original = read_levels()
+        shape = (cam.height, cam.width, cam.channels)
+        buffer = create_string_buffer(cam.height * cam.width * cam.channels)
+        source = np.frombuffer(buffer, np.uint8).reshape(shape)
+        if lc.FLIP_PIECES:
+            source = source[::-1]
+        piece_count = (1024 + cam.height - 1) // cam.height
+        image = np.empty((piece_count * cam.height, cam.width, cam.channels), np.uint8)
+        capture = ksj.KSJ_CaptureRgbData
+
+        def read_piece():
+            rc = capture(IDX, buffer)
+            if rc != 0:
+                raise lc.CameraError(f"Ошибка захвата: код SDK {rc}")
+
+        folder = SNAPSHOT_DIR / time.strftime("black-levels-%Y%m%d-%H%M%S")
+        folder.mkdir(parents=True)
+        print(f"Снимки: {folder} | исходный уровень чёрного по сегментам: {original}", flush=True)
+        try:
+            for level in (*range(0, 256, 32), 255):
+                for segment in range(segments.value):
+                    rc = ksj.KSJ_AWAIBA_SetBlackLevel(IDX, segment, level)
+                    if rc != 0:
+                        raise lc.CameraError(f"Уровень {level}, сегмент {segment}: код SDK {rc}")
+                warmup_until = time.monotonic() + 0.3
+                while time.monotonic() < warmup_until:
+                    read_piece()
+                actual = read_levels()
+                if actual != [level] * segments.value:
+                    raise lc.CameraError(f"Задан уровень {level}, SDK вернул {actual}")
+                for offset in range(0, len(image), cam.height):
+                    read_piece()
+                    image[offset:offset + cam.height] = source
+
+                frame = image[:1024]
+                path = folder / f"black_{level:03d}.png"
+                if not cv2.imwrite(str(path), frame):
+                    raise OSError(f"Не удалось записать {path}")
+                roi = frame[:, X0:X1]
+                mean = roi.mean(axis=(0, 1))
+                zero = (roi == 0).mean(axis=(0, 1)) * 100
+                saturated = (roi == 255).mean(axis=(0, 1)) * 100
+                print(f"{path.name} | SDK {actual} | среднее BGR {mean.round(1).tolist()} "
+                      f"| нулей, % {zero.round(1).tolist()} "
+                      f"| в 255, % {saturated.round(1).tolist()}", flush=True)
+        finally:
+            for segment, value in enumerate(original):
+                rc = ksj.KSJ_AWAIBA_SetBlackLevel(IDX, segment, value)
+                if rc != 0:
+                    print(f"Не удалось восстановить уровень {value} сегмента {segment}: код SDK {rc}",
+                          file=sys.stderr)
+    finally:
+        cam.close()
 
 
 def sensitivity_sweep():
@@ -680,6 +894,9 @@ def color_info():
             print("    " + " ".join(f"{m9[r_ * 3 + c_]:7.3f}" for c_ in range(3)))
     if ksj.KSJ_GetParam(IDX, 4, byref(v)) >= 0:
         print(f"  гамма (KSJ_GAMMA): {v.value}")
+    configured_gain = _flat_settings().get("gain")
+    if configured_gain is None:
+        configured_gain = GAIN
     segs = c_int()
     if ksj.KSJ_AWAIBA_GetSegmentNum(IDX, byref(segs)) >= 0:
         for sg in range(segs.value):
@@ -691,7 +908,7 @@ def color_info():
             ksj.KSJ_AWAIBA_GetBlackLevelRange(IDX, sg, byref(blo), byref(bhi))
             print(f"  сегмент {sg}: усиление {g.value} (диапазон {lo.value}.."
                   f"{hi.value}; камера показывает 255 - заданное, задано "
-                  f"{_flat_settings().get('gain') or GAIN}), уровень чёрного "
+                  f"{configured_gain}), уровень чёрного "
                   f"{b_.value} (диапазон {blo.value}..{bhi.value})")
 
     buf = create_string_buffer(cam.width * cam.height * cam.channels)
@@ -1040,8 +1257,14 @@ def main():
     if "--gain-sweep" in sys.argv:
         gain_sweep()
         return
+    if "--startup-gain-check" in sys.argv:
+        startup_gain_check()
+        return
     if "--black-sweep" in sys.argv:
         black_sweep()
+        return
+    if "--black-photos" in sys.argv:
+        black_photos()
         return
     if "--sensitivity-sweep" in sys.argv:
         sensitivity_sweep()

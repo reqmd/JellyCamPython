@@ -59,11 +59,11 @@ else:
 IDX = 0
 SENSOR_WIDTH = 2048
 SENSOR_ROWS = 2             # физических ряда у сенсора Awaiba
-LINES = 2                   # считываний сенсора в порции: 4 мс при 2000
+LINES = 4                   # считываний сенсора в порции: 4 мс при 2000
 # Выдержка строки, мс. Предел - меньше половины периода считывания
 # (оба ряда сенсора экспонируются по очереди): при 2000 в секунду это
 # до 0.24 мс, при 4000 - до 0.12. Проверка: --exposure-sweep.
-EXPOSURE_MS = 0.225
+EXPOSURE_MS = 0.12
 TRIGGER_MODE = 3            # 3 = фиксированная частота строк
 # Считываний в секунду. Рабочее значение машины - 2000 (при выдержке
 # 0.225 мс 4000 камера не держит). Больше 4000 эта камера не держит: при 8000 порция
@@ -71,14 +71,14 @@ TRIGGER_MODE = 3            # 3 = фиксированная частота ст
 # кусок ленты между порциями пропадает целиком. Предметы на стыках порций
 # от этого и резались. Проверено gapcheck.py --sweep: при 4000 и 3000 цикл
 # совпадает с расчётом, при 6000 и 8000 он ровно вдвое длиннее.
-FIXED_RATE = 2000.0
+FIXED_RATE = 4000.0
 # Усиление сегментов сенсора, как его принимает KSJ_AWAIBA_SetGain:
 # 0..255, больше - ярче (проверено перебором: 0 - лента около 135, 200 -
 # в 255). Читается обратно оно перевёрнутым: KSJ_AWAIBA_GetGain отдаёт
 # 255 - значение, поэтому --color-info при 200 показывает 55. На яркость
 # сильнее усиления влияет уровень чёрного (camera.black_level).
 # Подбор: ./run.sh camera --gain-sweep.
-GAIN = 200
+GAIN = 0
 
 from .valve_config import CONFIG as _LOG_CONFIG
 CUT_CONFIG = dict(_LOG_CONFIG.get("processing") or {})
@@ -176,6 +176,7 @@ FLAT_DEFAULTS = {
     "ccm": None,                # цветовая матрица: None, "sdk" или 3x3 (RGB)
     "black_level": None,        # уровень чёрного сегментов; None - авто
     "gain": None,               # усиление 0..255, больше - ярче; None - GAIN
+    "gain_cycle_on_open": False, # повторить смену gain после запуска захвата
     "sensitivity": None,        # какие 8 бит из 12 (режим SDK); None - не трогать
     "flat_field": False,        # применять flat.npy к каждой порции
     "flat_target": 156,         # к какой яркости приводить пустую ленту
@@ -1062,7 +1063,7 @@ class LineCamera:
         ksj.KSJ_CaptureSetTimeOut.argtypes = (c_int, c_uint)
         return ksj
 
-    def _apply_settings(self, ksj):
+    def _apply_settings(self, ksj, *, report_gain=False):
         """
         Все настройки съёмки. Вызывается при открытии и повторно после
         ошибки захвата: SDK на сбое передачи может переинициализировать
@@ -1086,9 +1087,12 @@ class LineCamera:
         gain = GAIN if cfg.get("gain") is None else int(cfg["gain"])
         black = cfg.get("black_level")
         segs = c_int()
-        if ksj.KSJ_AWAIBA_GetSegmentNum(IDX, byref(segs)) >= 0:
+        gain = _gain_to_sdk(gain)
+        segments_rc = ksj.KSJ_AWAIBA_GetSegmentNum(IDX, byref(segs))
+        gain_codes = []
+        if segments_rc >= 0:
             for sgm in range(segs.value):
-                ksj.KSJ_AWAIBA_SetGain(IDX, sgm, _gain_to_sdk(gain))
+                gain_codes.append(ksj.KSJ_AWAIBA_SetGain(IDX, sgm, gain))
                 if black is None:
                     ksj.KSJ_AWAIBA_AutoBlackLevel(IDX, sgm)
                 else:
@@ -1096,6 +1100,69 @@ class LineCamera:
         sens = cfg.get("sensitivity")
         if sens is not None and hasattr(ksj, "KSJ_SensitivitySetMode"):
             ksj.KSJ_SensitivitySetMode(IDX, int(sens))
+
+        if report_gain:
+            reported = []
+            if hasattr(ksj, "KSJ_AWAIBA_GetGain"):
+                for sgm in range(len(gain_codes)):
+                    value = c_int()
+                    rc = ksj.KSJ_AWAIBA_GetGain(IDX, sgm, byref(value))
+                    reported.append(value.value if rc >= 0 else f"ошибка {rc}")
+            print(f"  камера: gain={gain}, сегменты={segs.value} (код {segments_rc}), "
+                  f"Set={gain_codes}, Get SDK={reported}, black_level={black}, "
+                  f"sensitivity={sens}")
+        return gain, len(gain_codes)
+
+    def _cycle_gain_on_open(self, gain, segments):
+        """Run the tested gain transition before publishing captured rows."""
+        if not segments:
+            raise CameraError("не удалось определить сегменты для смены усиления")
+        ksj = self.ksj
+        native = self.native_capture
+        shape = (self.height, self.width, self.channels)
+        buf = None if native else create_string_buffer(
+            self.width * self.height * self.channels)
+
+        def drain():
+            # Keep reading while the camera settles, as in --startup-gain-check.
+            deadline = time.perf_counter() + 0.25
+            last = None
+            errors = {}
+            while time.perf_counter() < deadline:
+                if native:
+                    rc, frame = native.acquire(IDX, shape)
+                else:
+                    rc = ksj.KSJ_CaptureRgbData(IDX, buf)
+                    if rc >= 0:
+                        frame = np.frombuffer(buf, np.uint8).reshape(shape).copy()
+                if rc < 0:
+                    errors[rc] = errors.get(rc, 0) + 1
+                else:
+                    last = frame
+            if errors:
+                print(f"  камера: ошибки захвата во время смены усиления {errors}")
+            if last is None:
+                raise CameraError("нет кадров во время смены усиления")
+            return last
+
+        def set_gain(value):
+            codes = [ksj.KSJ_AWAIBA_SetGain(IDX, seg, value)
+                     for seg in range(segments)]
+            if any(rc < 0 for rc in codes):
+                raise CameraError(f"SDK отклонил gain={value}: Set={codes}")
+
+        before = drain()
+        temporary = 255 if gain < 255 else 0
+        try:
+            set_gain(temporary)
+            drain()
+        finally:
+            set_gain(gain)
+        after = drain()
+        bgr_before = before[:, X0:X1].mean(axis=(0, 1)).round(1).tolist()
+        bgr_after = after[:, X0:X1].mean(axis=(0, 1)).round(1).tolist()
+        print(f"  камера: цикл усиления {gain} → {temporary} → {gain}; "
+              f"B G R до {bgr_before}, после {bgr_after}")
 
     def open(self):
         ksj = self._load()
@@ -1118,7 +1185,7 @@ class LineCamera:
         if hasattr(ksj, "KSJ_Open"):
             ksj.KSJ_Open(IDX)
 
-        self._apply_settings(ksj)
+        gain, gain_segments = self._apply_settings(ksj, report_gain=True)
         piece_sec = LINES / FIXED_RATE
 
         w, h, bits = c_int(), c_int(), c_int()
@@ -1143,6 +1210,12 @@ class LineCamera:
               + (f"; детектору - блоками по {self.group} порции "
                  f"({self.chunk_rows} строк, {piece_sec*self.group*1000:.1f}"
                  f" мс)" if self.group > 1 else ""))
+        if _flat_settings().get("gain_cycle_on_open") is True:
+            try:
+                self._cycle_gain_on_open(gain, gain_segments)
+            except (Exception, KeyboardInterrupt):
+                self.close()
+                raise
 
     def close(self):
         self._running = False
@@ -1190,7 +1263,7 @@ class LineCamera:
         skip = SKIP_PIECES
         last_end = None
         failed = False          # была ошибка, ждём первую удачную порцию
-        level_ok = None         # яркость ленты до сбоя
+        last_good_piece = None  # сырая порция до сбоя
         level_check = False     # сравнить яркость после восстановления
         piece_sec = LINES / FIXED_RATE
         prev_true = None        # когда на самом деле снята прошлая порция
@@ -1291,17 +1364,20 @@ class LineCamera:
                 # Перевернув порцию, получаем сплошной поток сверху вниз.
                 piece = (piece[::-1] if FLIP_PIECES else piece).copy()
 
-            # Яркость ленты - чтобы после сбоя было видно, что изменилось.
-            level = piece[::16, X0:X1:16].reshape(-1, 3).mean(axis=0)
+            # Порции владеют своим буфером. Считаем яркость только при
+            # восстановлении, пока доступны сырые порции до и после сбоя.
             if level_check:
                 level_check = False
-                was = ("?" if level_ok is None
-                       else " ".join(f"{v:.0f}" for v in level_ok))
+                was = "?"
+                if last_good_piece is not None:
+                    before = last_good_piece[::16, X0:X1:16].mean(axis=(0, 1))
+                    was = " ".join(f"{v:.0f}" for v in before)
+                level = piece[::16, X0:X1:16].mean(axis=(0, 1))
                 now = " ".join(f"{v:.0f}" for v in level)
                 print(f"  камера: яркость ленты B G R до сбоя {was}, "
                       f"после восстановления {now}")
             else:
-                level_ok = level
+                last_good_piece = piece
             tap = self.tap
             if tap is not None and len(tap) < self.tap_max:
                 tap.append(piece)           # калибровка: сырые порции
