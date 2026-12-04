@@ -98,6 +98,15 @@ def capture(seconds):
             worker.join()
         cam.close()
     report('ЗАХВАТ', stats)
+    intervals = stats['между готовыми блоками']
+    if intervals:
+        blocks_per_sec = len(intervals) * 1000 / sum(intervals)
+        print(f"Готовых блоков: {len(intervals) + 1}, темп {blocks_per_sec:.1f} блоков/с, "
+              f"{blocks_per_sec * cam.chunk_rows:.1f} строк/с")
+    if cam.gap_n:
+        print(f"Цикл захвата, среднее: вызов backend {cam.call_sum / cam.gap_n:.3f} мс, "
+              f"пауза до следующего вызова {cam.gap_sum / cam.gap_n:.3f} мс "
+              f"(макс {cam.gap_max:.3f} мс), замеров {cam.gap_n}")
     print(f"Строк/блок={cam.chunk_rows}, период блока по настройке={cam.group*cam.piece_sec*1000:.3f} мс, "
           f"потери очереди={cam.dropped}, ошибки SDK={cam.errors}")
     if failure:
