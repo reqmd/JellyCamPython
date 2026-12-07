@@ -41,6 +41,7 @@ import cv2
 from . import diagnostic_capture as diag
 import numpy as np
 
+from . import valve_config
 from .paths import CALIBRATION_DIR, calibration_input
 
 if sys.platform == "win32":
@@ -161,8 +162,9 @@ BG_FILE = CALIBRATION_DIR / "background.npy"
 # график приложения, детекция, снимок, вырезки для сети - видят уже ровную
 # картинку. Коэффициенты снимаются по пустой ленте:
 #     ./run.sh camera --flat
-# и лежат в flat.npy. Включается в config: camera.flat_field.
+# и лежат в flat.npy (fixed) или flat_peak.npy (peak).
 FLAT_FILE = CALIBRATION_DIR / "flat.npy"
+FLAT_PEAK_FILE = CALIBRATION_DIR / "flat_peak.npy"
 FLAT_PIECES = 250               # порций на калибровку
 # Чёрное: что камера даёт при закрытом объективе, по столбцу и каналу.
 # Снимается ./run.sh camera --dark. Вычитается из каждой порции до
@@ -178,10 +180,11 @@ FLAT_DEFAULTS = {
     "gain": None,               # усиление 0..255, больше - ярче; None - GAIN
     "gain_cycle_on_open": False, # повторить смену gain после запуска захвата
     "sensitivity": None,        # какие 8 бит из 12 (режим SDK); None - не трогать
-    "flat_field": False,        # применять flat.npy к каждой порции
+    "flat_field": False,        # применять выравнивание к каждой порции
     "flat_target": 156,         # к какой яркости приводить пустую ленту
     "flat_per_channel": True,   # свой коэффициент на B, G, R
     "flat_max_gain": 4.0,       # предел поправки в обе стороны
+    "flat_mode": "fixed",       # fixed: flat.npy, peak: пик в полосе HMI
 }
 
 
@@ -194,6 +197,29 @@ def _flat_settings():
     except Exception:
         pass
     return cfg
+
+
+def valve_flat_band(width):
+    """Границы HMI включают оба крайних столбца. Срез NumPy исключает правый."""
+    registers = valve_config.REGISTERS
+    return (min(width, registers[valve_config.FOV_LEFT_REG]),
+            min(width, registers[valve_config.FOV_RIGHT_REG] + 1))
+
+
+def peak_flat_gain(profile, band, max_gain):
+    """Цель по среднему профилю двух рядов и отдельная поправка для каждого ряда."""
+    left, stop = band
+    if not 0 <= left < stop <= profile.shape[1]:
+        raise ValueError("пустая рабочая полоса клапанов")
+    levels = profile[:, left:stop]
+    target = float(levels.mean(axis=0).max())
+    if target < 8:
+        raise ValueError("сигнал в рабочей полосе слишком слаб для выравнивания")
+    if not np.isfinite(max_gain) or max_gain < 1:
+        raise ValueError("camera.flat_max_gain должен быть конечным числом не меньше 1")
+    gain = np.ones(levels.shape, dtype=np.float32)
+    np.divide(target, levels, out=gain, where=levels >= 8)
+    return target, np.clip(gain, 1 / max_gain, max_gain)
 
 
 def _band_from_config():
@@ -297,6 +323,10 @@ GRAPH_SCALE = 64            # множитель под шкалу прилож�
 GRAPH_MAX = 16383           # потолок после домножения
 GRAPH_ALPHA = 0.05          # вес новой строки в усреднённом графике
 GRAPH_PERIOD_SEC = 0.05     # как часто обновлять график, 20 раз в секунду
+LOG_CAMERA_CENTER_DIP = bool((_LOG_CONFIG.get("logging") or {}).get("camera_center_dip", True))
+CENTER_DIP_CONFIRM_SAMPLES = 11   # около 0,5 с между первым и последним профилем
+CENTER_DIP_MIN_DROP = 24          # уровней на шкале 0..255
+CENTER_DIP_MIN_FRACTION = 0.30    # относительно более тёмного края
 
 
 class CameraError(RuntimeError):
@@ -937,6 +967,9 @@ class LineCamera:
     def __init__(self):
         self.ksj = None
         self.width = self.height = self.channels = 0
+        self._peak_profile = None     # медианы пустой ленты после dark / CCM
+        self._peak_band = None
+        self._peak_gain = None
         self.frames = queue.Queue(maxsize=QUEUE_SIZE)
         self.errors = {}
         self.grabbed = 0
@@ -996,6 +1029,9 @@ class LineCamera:
         self._avg_graph = None
         self._avg_acc = None            # накопитель усреднения, float32
         self._graph_at = 0.0            # когда обновляли последний раз
+        self._center_dip_band = None
+        self._center_dip_active = False
+        self._center_dip_samples = 0
 
     def reset_pipeline_metrics(self):
         """Start fresh timing counters for the next sorting session."""
@@ -1041,6 +1077,39 @@ class LineCamera:
 
         self._live_graph = pack(line)
         self._avg_graph = pack(self._avg_acc)
+        if LOG_CAMERA_CENTER_DIP:
+            self._check_center_dip(line[:, 2])
+
+    def _check_center_dip(self, blue):
+        """Широкий провал на синем фоне: середина темнее обоих краёв."""
+        band = valve_flat_band(blue.size)
+        if band != self._center_dip_band:
+            self._center_dip_band = band
+            self._center_dip_samples = 0
+        left, stop = band
+        width = stop - left
+        edge = width // 5
+        if edge < 1:
+            return
+        third = width // 3
+        left_level = float(np.median(blue[left:left + edge]))
+        middle_level = float(np.median(blue[left + third:stop - third]))
+        right_level = float(np.median(blue[stop - edge:stop]))
+        reference = min(left_level, right_level)
+        threshold = max(CENTER_DIP_MIN_DROP, reference * CENTER_DIP_MIN_FRACTION)
+        dip = reference - middle_level >= threshold
+        if dip == self._center_dip_active:
+            self._center_dip_samples = 0
+            return
+        self._center_dip_samples += 1
+        if self._center_dip_samples < CENTER_DIP_CONFIRM_SAMPLES:
+            return
+
+        self._center_dip_active = dip
+        self._center_dip_samples = 0
+        message = "ПРОВАЛ ЯРКОСТИ В ЦЕНТРЕ" if dip else "ПРОВАЛ ЯРКОСТИ В ЦЕНТРЕ ИСЧЕЗ"
+        print(f"  камера: {message} | x={left}..{stop - 1} | "
+              f"B слева={left_level:.1f}, центр={middle_level:.1f}, справа={right_level:.1f} (0..255)")
 
     # --- подключение ----------------------------------------------------
 
@@ -1723,7 +1792,11 @@ class LineCamera:
         want = (self.width, self.channels)
         bg_file = calibration_input(BG_FILE)
         bg_rows_file = bg_file.with_name(BG_ROWS_FILE.name)
-        if bg_file.is_file():
+        if self._peak_gain is not None:
+            # Даже при малом среднем расхождении старый фон может быть
+            # снят с другими коэффициентами или границами рабочей полосы.
+            print("  камера: переснимаю фон с выравниванием peak")
+        elif bg_file.is_file():
             bg = np.load(bg_file)
             if bg.shape != want:
                 print(f"  фон в {bg_file} имеет форму {bg.shape}, "
@@ -1777,13 +1850,17 @@ class LineCamera:
 
     # --- публичный интерфейс --------------------------------------------
 
+    @property
+    def flat_active(self):
+        return self.flat2 is not None or self._peak_gain is not None
+
     def process(self, piece):
         """
-        Поправки к сырым строкам, по порядку: вычесть чёрное, выровнять
-        яркость по ширине, цветовая матрица. Одна функция и для работы, и
-        для camera_tools (--snap), чтобы снимок показывал ровно то, что
-        видит детектор. Высота piece - любая чётная.
+        Вычесть чёрное, применить fixed-выравнивание, затем цветовую
+        матрицу. Peak-выравнивание выполняется после матрицы в полосе HMI.
+        Снимок (--snap) и детектор используют одни и те же поправки.
         """
+        raw = piece
         n = piece.shape[0]
         if self.dark2 is not None:
             piece = cv2.subtract(piece, self._tile("dark", self.dark2, n))
@@ -1796,7 +1873,31 @@ class LineCamera:
             # Каждый канал - смесь трёх: убирает перекрёстную
             # чувствительность фильтров сенсора.
             piece = cv2.transform(piece, self.ccm)
+        if self._peak_profile is not None:
+            band = valve_flat_band(piece.shape[1])
+            if band != self._peak_band:
+                self._refresh_peak_flat(band)
+            if self._peak_gain is not None:
+                if piece is raw:
+                    piece = piece.copy()   # сырые строки могут храниться в tap
+                left, stop = band
+                view = piece[:, left:stop]
+                cv2.multiply(view, self._tile("flat_peak", self._peak_gain, n),
+                             dst=view, dtype=cv2.CV_8U)
         return piece
+
+    def _refresh_peak_flat(self, band):
+        self._peak_band = band
+        self._tiles.clear()
+        try:
+            target, self._peak_gain = peak_flat_gain(
+                self._peak_profile, band, self._peak_max_gain)
+        except ValueError as exc:
+            self._peak_gain = None
+            print(f"  камера: выравнивание peak выключено ({exc})")
+            return
+        print(f"  камера: выравнивание peak, x={band[0]}..{band[1] - 1}, "
+              f"цель {target:.1f} (на графике {target * GRAPH_SCALE:.0f})")
 
     def _tile(self, name, two, n):
         """(2, ширина, 3) -> (n, ширина, 3): ряды сенсора через строку."""
@@ -1843,10 +1944,35 @@ class LineCamera:
         cfg = _flat_settings()
         self._load_color(cfg)
         self.flat2 = None
+        self._peak_profile = self._peak_band = self._peak_gain = None
         if not cfg.get("flat_field"):
             print("  выравнивание яркости по ширине выключено "
                   "(camera.flat_field)")
             return
+        if cfg["flat_mode"] == "peak":
+            path = FLAT_PEAK_FILE
+            if not path.is_file():
+                print(f"  камера: нет {path}, снимите профиль: ./run.sh camera --flat")
+                return
+            try:
+                with path.open("rb") as f:
+                    profile = np.load(f, allow_pickle=False)
+                if (not isinstance(profile, np.ndarray)
+                        or profile.shape != (SENSOR_ROWS, self.width, self.channels)
+                        or profile.dtype.kind not in "fiu"
+                        or not np.isfinite(profile).all()
+                        or profile.min() < 0 or profile.max() > 255):
+                    raise ValueError("некорректные значения или размер")
+            except (OSError, ValueError, EOFError) as exc:
+                print(f"  камера: не читается {path} ({exc}), снимите профиль заново")
+                return
+            self._peak_max_gain = float(cfg["flat_max_gain"])
+            self._peak_profile = profile.astype(np.float32)
+            valve_config.load_valves(only_if_unloaded=True)
+            self._refresh_peak_flat(valve_flat_band(self.width))
+            return
+        if cfg["flat_mode"] != "fixed":
+            raise CameraError(f"неизвестный camera.flat_mode: {cfg['flat_mode']!r}")
         flat_file = calibration_input(FLAT_FILE)
         if not flat_file.is_file():
             print(f"  выравнивание яркости ВКЛЮЧЕНО, но нет {FLAT_FILE} - "
@@ -1872,6 +1998,8 @@ class LineCamera:
 
     def start(self):
         self.open()
+        if LOG_CAMERA_CENTER_DIP:
+            valve_config.load_valves(only_if_unloaded=True)
         self._load_flat()
         self._running = True
 

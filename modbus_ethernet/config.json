@@ -40,7 +40,8 @@
     "centroid_late_ms": 1.0
   },
   "camera": {
-    "flat_field": false,
+    "flat_field": true,
+    "flat_mode": "peak",
     "flat_target": 156,
     "flat_per_channel": true,
     "flat_max_gain": 16.0,
@@ -50,11 +51,7 @@
     ],
     "median": 3,
     "dark_subtract": false,
-    "ccm": [
-  [1.000, 0.000, 0.000],
-  [0.000, 0.880, 0.000],
-  [0.000, 0.000, 1.000]
-  ],
+    "ccm": null,
     "gain": 225,
     "gain_cycle_on_open": true,
     "black_level": 32,

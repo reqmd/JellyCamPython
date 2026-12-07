@@ -39,6 +39,7 @@ import numpy as np
 
 from server import line_camera as lc
 from server.paths import CALIBRATION_DIR, SNAPSHOT_DIR, calibration_input
+from server.valve_config import load_valves
 from server.line_camera import (
     DARK_FILE,
     EXPOSURE_MS,
@@ -345,9 +346,8 @@ def snapshot(seconds=3.0):
     process = cam.process
     stop()
 
-    # Те же поправки, что в работе: чёрное, выравнивание, матрица.
+    # Те же поправки, что в работе.
     pieces = [process(p_) for p_ in pieces]
-    flat = cam.flat2
     rows = np.concatenate(pieces)
     # То же отличие от фона, что считает детектор: по каналам, за вычетом
     # общего сдвига строки, максимум по трём каналам.
@@ -361,7 +361,7 @@ def snapshot(seconds=3.0):
           f"строка занята от {MIN_ROW_PIXELS} пикселей")
     level = rows[:, X0:X1].reshape(-1, 3).mean(axis=0)
     print("яркость ленты B G R: " + " ".join(f"{v:.0f}" for v in level)
-          + (" (с выравниванием)" if flat is not None else ""))
+          + (" (с выравниванием)" if cam.flat_active else ""))
     empty = dm[busy < MIN_ROW_PIXELS]
     full = busy >= MIN_ROW_PIXELS
     print(f"занятых строк: {full.sum()} из {rows.shape[0]}")
@@ -932,6 +932,44 @@ def color_info():
               "Уровень чёрного надо поднять, чтобы чёрное было около 4-8")
 
 
+def _save_peak_profile(cam, stack, cfg):
+    """Снять профиль, который видит график до peak-выравнивания."""
+    load_valves(only_if_unloaded=True)
+    band = lc.valve_flat_band(cam.width)
+    left, stop = band
+    prepared = cam.process(stack)
+    profile = np.stack([np.median(prepared[phase::2], axis=0) for phase in (0, 1)])
+    profile = profile.astype(np.float32)
+    limit = float(cfg["flat_max_gain"])
+    try:
+        target, gain = lc.peak_flat_gain(profile, band, limit)
+    except ValueError as exc:
+        raise SystemExit(f"Не удалось вычислить peak: {exc}") from exc
+
+    before = profile.mean(axis=0)
+    corrected = profile.copy()
+    corrected[:, left:stop] = np.clip(profile[:, left:stop] * gain, 0, 255)
+    after = corrected.mean(axis=0)
+    SNAPSHOT_DIR.mkdir(parents=True, exist_ok=True)
+    preview = SNAPSHOT_DIR / "calib_peak.png"
+    if not _profile_png(str(preview), before, after, target, band=band):
+        raise OSError(f"Не удалось сохранить график {preview}")
+
+    CALIBRATION_DIR.mkdir(parents=True, exist_ok=True)
+    temporary = lc.FLAT_PEAK_FILE.with_suffix(".tmp.npy")
+    np.save(temporary, profile)
+    temporary.replace(lc.FLAT_PEAK_FILE)
+
+    column, channel = np.unravel_index(np.argmax(before[left:stop]), before[left:stop].shape)
+    print(f"  peak: x={left}..{stop - 1}, канал {'BGR'[channel]}, пик x={left + column}, "
+          f"цель {target:.1f} (на графике {target * lc.GRAPH_SCALE:.0f})")
+    print(f"  поправка в рабочей полосе x{gain.min():.2f}..x{gain.max():.2f}, "
+          f"яркость после выравнивания {after[left:stop].min():.1f}..{after[left:stop].max():.1f}")
+    if not np.allclose(corrected[:, left:stop], target, rtol=0, atol=0.5):
+        print("  часть столбцов не достигает цели из-за слабого сигнала или предела усиления")
+    print(f"  профиль: {lc.FLAT_PEAK_FILE}, до/после: {preview}")
+
+
 def calibrate_flat(target=None):
     """
     Калибровка ровной яркости: ./run.sh camera --flat [--target 156]
@@ -948,6 +986,21 @@ def calibrate_flat(target=None):
     яркости, цвет ленты не меняется.
     """
     cfg = _flat_settings()
+    if cfg["flat_mode"] == "peak":
+        if target is not None:
+            raise SystemExit("В режиме peak цель выбирается автоматически, запустите --flat без --target")
+        cam = LineCamera()
+        try:
+            cam.open()
+            cam._load_color(cfg)
+            input("\nЛента пустая, объектив открыт, рабочий свет включён. Enter...")
+            buf = create_string_buffer(cam.height * cam.width * cam.channels)
+            stack = _grab(cam.ksj, buf, cam, FLAT_PIECES, strict=True)
+            _save_peak_profile(cam, stack, cfg)
+        finally:
+            cam.close()
+        print("Включите camera.flat_field и перезапустите сервер с пустой лентой.")
+        return
     target = float(target if target is not None else cfg["flat_target"])
     top = float(cfg["flat_max_gain"])
     per_channel = bool(cfg["flat_per_channel"])
@@ -1042,40 +1095,46 @@ def calibrate_flat(target=None):
           "Фон при старте пересоберётся сам - лента должна быть пустой")
 
 
-def _grab(ksj, buf, cam, n):
+def _grab(ksj, buf, cam, n, *, strict=False):
     """n порций подряд, сырых, перевёрнутых как в работе: (строки, 2048, 3)."""
     for _ in range(SKIP_PIECES):
         ksj.KSJ_CaptureRgbData(IDX, buf)
     out = []
     for _ in range(n):
-        ksj.KSJ_CaptureRgbData(IDX, buf)
+        rc = ksj.KSJ_CaptureRgbData(IDX, buf)
+        if strict and rc != 0:
+            raise lc.CameraError(f"Ошибка съёмки профиля: код SDK {rc}")
         p_ = np.frombuffer(buf, np.uint8).reshape(cam.height, cam.width,
                                                    cam.channels)
         out.append((p_[::-1] if lc.FLIP_PIECES else p_).copy())
     return np.concatenate(out)
 
 
-def _profile_png(path, raw, done, target):
+def _profile_png(path, raw, done, target, band=None):
     """Два графика яркости по ширине: до и после поправок."""
     h, w = 300, 1024
     img = np.full((2 * h + 30, w, 3), 255, np.uint8)
     colors = [(255, 0, 0), (0, 160, 0), (0, 0, 255)]          # B G R
-    for k, (prof, title) in enumerate(((raw, "до"), (done, "после"))):
+    width = raw.shape[0]
+    left, stop = band if band is not None else (X0, X1)
+    first = left * w // width
+    last_column = stop - 1 if band is not None else stop
+    last = last_column * w // width
+    xs = np.arange(width) * w // width
+    for k, prof in enumerate((raw, done)):
         top = k * (h + 30)
         y = top + h - int(target / 255 * (h - 10))
-        cv2.line(img, (0, y), (w, y), (180, 180, 180), 1)
-        cv2.line(img, (X0 * w // SENSOR_WIDTH, top),
-                 (X0 * w // SENSOR_WIDTH, top + h), (200, 200, 200), 1)
-        cv2.line(img, (X1 * w // SENSOR_WIDTH, top),
-                 (X1 * w // SENSOR_WIDTH, top + h), (200, 200, 200), 1)
-        xs = np.arange(SENSOR_WIDTH) * w // SENSOR_WIDTH
+        line_left, line_right = (first, last) if band is not None else (0, w)
+        cv2.line(img, (line_left, y), (line_right, y), (180, 180, 180), 1)
+        cv2.line(img, (first, top), (first, top + h), (200, 200, 200), 1)
+        cv2.line(img, (last, top), (last, top + h), (200, 200, 200), 1)
         for c in range(3):
             ys = top + h - (prof[:, c] / 255 * (h - 10)).astype(int)
             pts = np.stack([xs, ys], 1).reshape(-1, 1, 2).astype(np.int32)
             cv2.polylines(img, [pts], False, colors[c], 1)
         cv2.putText(img, "before" if k == 0 else "after", (8, top + 20),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 0), 1)
-    cv2.imwrite(path, img)
+    return cv2.imwrite(path, img)
 
 
 def _save_camera_config(values):
@@ -1115,8 +1174,11 @@ def calibrate():
     до/после - в calib.png. Цветовая матрица не трогается.
     """
     cfg = lc._flat_settings()
+    peak = cfg["flat_mode"] == "peak"
     target = float(cfg.get("flat_target") or 156)
     if "--target" in sys.argv:
+        if peak:
+            raise SystemExit("В режиме peak цель выбирается автоматически, запустите --calibrate без --target")
         target = float(sys.argv[sys.argv.index("--target") + 1])
     per_channel = bool(cfg.get("flat_per_channel", True))
     top = float(cfg.get("flat_max_gain") or 4.0)
@@ -1192,7 +1254,15 @@ def calibrate():
 
         # 3. Выравнивание по пустой ленте и проверка.
         input("\n[3/3] Откройте объектив, лента пустая. Enter...")
-        st = _grab(ksj, buf, cam, FLAT_PIECES).astype(np.float32)
+        st = _grab(ksj, buf, cam, FLAT_PIECES, strict=peak)
+        if peak:
+            cam._load_color(dict(cfg, dark_subtract=True))
+            _save_peak_profile(cam, st, cfg)
+            _save_camera_config({"gain": gain, "black_level": black,
+                                 "dark_subtract": True, "flat_field": True})
+            print("Перезапустите сервер с пустой лентой.")
+            return
+        st = st.astype(np.float32)
         raws = [np.median(st[0::2], axis=0), np.median(st[1::2], axis=0)]
         gains = []
         for i, raw_ in enumerate(raws):

@@ -253,8 +253,13 @@ def save_valves(count, coords, left, right):
         print(f"  не удалось сохранить {VALVE_FILE}: {e}")
 
 
-def load_valves():
+_valves_configured = False
+
+
+def load_valves(*, only_if_unloaded=False):
     """Читает сохранённую конфигурацию клапанов при запуске, если файл есть."""
+    if only_if_unloaded and _valves_configured:
+        return True
     path = Path(VALVE_FILE)
     if path == DEFAULT_VALVE_FILE:
         path = existing_file(path, SERVER_DIR / "valves.json", INITIAL_VALVE_FILE)
@@ -279,6 +284,7 @@ def load_valves():
 
 def apply_valves(count, coords, announce=None):
     """Кладёт конфигурацию в оба блока и пересчитывает поле зрения."""
+    global _valves_configured
     for count_reg, base in ((VALVE_COUNT_REG, VALVE_BASE),
                             (VALVE_W_COUNT_REG, VALVE_W_BASE)):
         REGISTERS[count_reg] = count
@@ -288,6 +294,7 @@ def apply_valves(count, coords, announce=None):
     left, right = compute_fov(coords)
     REGISTERS[FOV_LEFT_REG] = clamp_u16(left)
     REGISTERS[FOV_RIGHT_REG] = clamp_u16(right)
+    _valves_configured = True
 
     if announce:
         print(f"клапаны ({announce}): {count} шт., "
