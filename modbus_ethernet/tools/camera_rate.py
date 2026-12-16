@@ -3,7 +3,7 @@
 import argparse
 import math
 from collections import Counter
-from ctypes import byref, c_float, c_int, create_string_buffer
+from ctypes import byref, c_float, create_string_buffer
 from statistics import quantiles
 from time import perf_counter_ns
 
@@ -25,7 +25,7 @@ def report_settings(sdk, index, label):
 def configure(sdk, lc, rate, scans_per_piece, exposure_us):
     index = lc.IDX
     settings = (
-        ("TriggerMode", sdk.KSJ_TriggerModeSet, (index, 3)),
+        ("TriggerMode", sdk.KSJ_TriggerModeSet, (index, lc.TRIGGER_MODE)),
         ("FixedFrameRate", sdk.KSJ_SetFixedFrameRateEx, (index, rate)),
         ("ExposureTime", sdk.KSJ_ExposureTimeSet, (index, exposure_us / 1000)),
     )
@@ -42,14 +42,13 @@ def configure(sdk, lc, rate, scans_per_piece, exposure_us):
         print(f"  замер пропущен: SDK отклонил размер порции (код {rc})")
         return None
 
-    width, height, bits = c_int(), c_int(), c_int()
-    rc = sdk.KSJ_CaptureGetSizeEx(index, byref(width), byref(height), byref(bits))
-    if rc != 0:
-        raise lc.CameraError(f"CaptureGetSizeEx: код SDK {rc}")
-    expected_shape = (lc.SENSOR_WIDTH, lc.SENSOR_ROWS * scans_per_piece, 24)
-    shape = (width.value, height.value, bits.value)
-    if shape != expected_shape:
-        print(f"  замер пропущен: SDK вернул {shape}, ожидались {expected_shape} (ширина, строки, биты)")
+    try:
+        shape = lc._capture_format(sdk, scans_per_piece)
+    except lc.CameraError as exc:
+        print(f"  замер пропущен: {exc}")
+        return None
+    if shape[2] != 24:
+        print(f"  замер пропущен: SDK вернул {shape[2]} бит на пиксель, ожидалось 24")
         return None
     return shape
 
@@ -97,8 +96,9 @@ def main():
 
     cam = lc.LineCamera()
     try:
-        cam.open()
-        sdk = cam.ksj
+        sdk = cam._load()
+        cam._initialize_sdk(sdk)
+        lc._check_sdk("KSJ_CaptureSetTimeOut", sdk.KSJ_CaptureSetTimeOut(lc.IDX, 1000))
         print("Замер выдачи KSJ_CaptureRgbData в заранее выделенный буфер. Успешный захват: код 0.")
         cases = [(2000, 2)] + [(4000, lines) for lines in args.lines]
         measured = 0
@@ -113,7 +113,14 @@ def main():
             print(f"  порция {width}×{height}, BGR{bits}, расчётный интервал {expected_ms:.3f} мс")
             report_settings(sdk, lc.IDX, "до замера")
             buffer = create_string_buffer(width * height * (bits // 8))
-            elapsed, codes, intervals = measure(sdk.KSJ_CaptureRgbData, lc.IDX, buffer, args.seconds)
+            def capture(index, destination):
+                rc = sdk.KSJ_CaptureRgbData(index, destination)
+                if rc != 0 and rc not in lc.DISCARD_FRAME_CODES:
+                    if lc._capture_format(sdk, scans_per_piece) != shape:
+                        raise lc.CameraError(f"после ошибки SDK {rc} изменился формат порции")
+                return rc
+
+            elapsed, codes, intervals = measure(capture, lc.IDX, buffer, args.seconds)
             pieces_per_sec = codes[0] / elapsed
             scans_per_sec = pieces_per_sec * scans_per_piece
             print(f"  за {elapsed:.3f} с коды захвата SDK: {dict(sorted(codes.items()))}")
@@ -123,6 +130,8 @@ def main():
                 p = quantiles(intervals, n=100, method="inclusive")
                 print(f"  между успешными порциями, мс: P50={p[49]:.3f}, P95={p[94]:.3f}, "
                       f"P99={p[98]:.3f}, максимум={max(intervals):.3f}")
+                late = sum(dt > expected_ms * 1.5 for dt in intervals)
+                print(f"  интервалов больше {expected_ms * 1.5:.3f} мс: {late}")
             else:
                 print("  мало успешных порций для расчёта интервалов")
             report_settings(sdk, lc.IDX, "после замера")

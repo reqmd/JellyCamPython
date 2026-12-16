@@ -26,6 +26,7 @@
 Старые вызовы "python3 line_camera.py --ключ" тоже работают.
 """
 
+import math
 import os
 import queue
 import sys
@@ -34,7 +35,7 @@ import time
 import traceback
 import warnings
 from collections import deque
-from ctypes import (CDLL, byref, c_float, c_int, c_uint, c_ushort,
+from ctypes import (CDLL, byref, c_bool, c_float, c_int, c_uint, c_ushort,
                     create_string_buffer)
 
 import cv2
@@ -42,6 +43,7 @@ from . import diagnostic_capture as diag
 import numpy as np
 
 from . import valve_config
+from .batch_capture import BatchSettings, GrainBatch
 from .paths import CALIBRATION_DIR, calibration_input
 
 if sys.platform == "win32":
@@ -60,18 +62,14 @@ else:
 IDX = 0
 SENSOR_WIDTH = 2048
 SENSOR_ROWS = 2             # физических ряда у сенсора Awaiba
-LINES = 4                   # считываний сенсора в порции: 4 мс при 2000
+LINES = 4                   # считываний сенсора в порции: 1 мс при 4000
 # Выдержка строки, мс. Предел - меньше половины периода считывания
 # (оба ряда сенсора экспонируются по очереди): при 2000 в секунду это
 # до 0.24 мс, при 4000 - до 0.12. Проверка: --exposure-sweep.
 EXPOSURE_MS = 0.12
 TRIGGER_MODE = 3            # 3 = фиксированная частота строк
-# Считываний в секунду. Рабочее значение машины - 2000 (при выдержке
-# 0.225 мс 4000 камера не держит). Больше 4000 эта камера не держит: при 8000 порция
-# приходит не раз в 8 мс, а раз в 16 - камера отдаёт каждый второй кадр, и
-# кусок ленты между порциями пропадает целиком. Предметы на стыках порций
-# от этого и резались. Проверено gapcheck.py --sweep: при 4000 и 3000 цикл
-# совпадает с расчётом, при 6000 и 8000 он ровно вдвое длиннее.
+# Считываний в секунду, по две строки на считывание. Предельный темп
+# зависит от выдержки и размера порции. Проверка: ./run.sh camera-rate.
 FIXED_RATE = 4000.0
 # Усиление сегментов сенсора, как его принимает KSJ_AWAIBA_SetGain:
 # 0..255, больше - ярче (проверено перебором: 0 - лента около 135, 200 -
@@ -171,10 +169,12 @@ FLAT_PIECES = 250               # порций на калибровку
 # выравнивания: иначе коэффициент выравнивания умножает и смещение
 # чёрного, и тёмные предметы получают ложный оттенок.
 DARK_FILE = CALIBRATION_DIR / "dark.npy"
+DEFAULT_WHITE_BALANCE = (1.0, 1.0, 1.0)
 FLAT_DEFAULTS = {
     "band": [],                 # полоса детектора [X0, X1]; пусто - из кода
     "median": None,             # ядро медианы (1, 3, 5); None - MEDIAN_KERNEL
     "dark_subtract": False,     # вычитать чёрное (dark.npy) до выравнивания
+    "white_balance": DEFAULT_WHITE_BALANCE,  # множители R, G, B
     "ccm": None,                # цветовая матрица: None, "sdk" или 3x3 (RGB)
     "black_level": None,        # уровень чёрного сегментов; None - авто
     "gain": None,               # усиление 0..255, больше - ярче; None - GAIN
@@ -333,6 +333,49 @@ class CameraError(RuntimeError):
     pass
 
 
+# The SDK documents these capture results as invalid image data.
+DISCARD_FRAME_CODES = (-12, -13, -14)
+
+
+def _check_sdk(operation, rc):
+    if rc != 0:
+        raise CameraError(f"{operation}: код SDK {rc}")
+
+
+def _read_sdk(ksj, name, *args, value_type=c_int):
+    getter = getattr(ksj, name, None)
+    if getter is None:
+        raise CameraError(f"в SDK отсутствует {name}")
+    value = value_type()
+    _check_sdk(name, getter(IDX, *args, byref(value)))
+    return value.value
+
+
+def _capture_format(ksj, scans_per_piece):
+    """Return the validated size for an 8-bit-per-channel capture buffer."""
+    width, height, bits = c_int(), c_int(), c_int()
+    size_ex = getattr(ksj, "KSJ_CaptureGetSizeExEx", None)
+    sample_bits = c_int()
+    rc = size_ex(IDX, byref(width), byref(height), byref(bits),
+                 byref(sample_bits)) if size_ex is not None else -3
+    if rc == -3:
+        _check_sdk("KSJ_CaptureGetSizeEx", ksj.KSJ_CaptureGetSizeEx(
+            IDX, byref(width), byref(height), byref(bits)))
+        sample_bits.value = 16 if _read_sdk(
+            ksj, "KSJ_GetData16Bits", value_type=c_bool) else 8
+    else:
+        _check_sdk("KSJ_CaptureGetSizeExEx", rc)
+    if sample_bits.value != 8:
+        raise CameraError(f"захват требует 8 бит на канал, SDK вернул {sample_bits.value}")
+    expected_height = SENSOR_ROWS * scans_per_piece
+    if (width.value, height.value) != (SENSOR_WIDTH, expected_height):
+        raise CameraError(f"SDK вернул порцию {width.value}×{height.value}, "
+                          f"ожидалась {SENSOR_WIDTH}×{expected_height}")
+    if bits.value not in (8, 24, 32):
+        raise CameraError(f"SDK вернул {bits.value} бит на пиксель")
+    return width.value, height.value, bits.value
+
+
 # --------------------------------------------------------------------------
 # Детектор. Работает порциями, без построчных циклов: при 16000 строк/с
 # цикл по строкам в Python не успевал бы.
@@ -407,6 +450,9 @@ class ObjectDetector:
         self.gap = 0                    # пустых строк после серии
         self.pending = []               # серии, ждущие строк снизу
         self.frames_enabled = True      # собирать кадры для снимка
+        self.batch_enabled = False
+        self.batch = None
+        self.batch_valid_from = 0
 
         self.gaps = 0                   # разрывов потока
         self.idle = 0                   # пустых порций
@@ -475,6 +521,9 @@ class ObjectDetector:
         """Потеряна порция. Текущую серию закрываем: в ней дыра."""
         self.gaps += 1
         self._close(force=True)
+        if self.batch_enabled:
+            self.pending.clear()
+            self.batch_valid_from = self.total
 
     # --- приём порции ---------------------------------------------------
 
@@ -509,7 +558,13 @@ class ObjectDetector:
         предмета под камерой.
         """
         counts, edge = self.row_stats(piece)
-        busy = counts >= MIN_ROW_PIXELS
+        # A small grain may be narrower than the single-photo row threshold.
+        # Batch photos confirm complete components by area before counting.
+        if self.batch_enabled and self.frames_enabled:
+            busy = counts >= max(TOUCH_PIXELS, MIN_ROW_PIXELS // 3)
+            dense = counts > (X1 - X0) * BG_SANE_FRACTION
+        else:
+            dense = busy = counts >= MIN_ROW_PIXELS
 
         base = self._store_piece(piece, counts >= TOUCH_PIXELS, t_end, lag)
 
@@ -521,7 +576,7 @@ class ObjectDetector:
         # предметов таких не бывает: это разошёлся фон, и маска срабатывает
         # на пустой ленте. Тогда не работает ни отбор, ни сборка кадра.
         self.busy_streak = (self.busy_streak + 1
-                            if busy.mean() > BG_SANE_FRACTION else 0)
+                            if dense.mean() > BG_SANE_FRACTION else 0)
         if self.busy_streak > self.buf_pieces:
             self._rebuild_background()
             return []
@@ -639,6 +694,8 @@ class ObjectDetector:
 
     def _ready(self):
         """Отдаёт кадры, под которые уже набрались строки снизу."""
+        if self.batch_enabled and self.frames_enabled:
+            return self._ready_batch()
         out = []
         while self.pending:
             lo, hi = self.pending[0]
@@ -648,6 +705,71 @@ class ObjectDetector:
             self.pending.pop(0)
             out.append(self._window(lo, hi))
         return out
+
+    def _ready_batch(self):
+        batch = self.batch
+        if batch is None or batch.done:
+            self.pending.clear()
+            return []
+
+        # Wait for a short tail of real rows, then label adjacent series
+        # together. A grain in that shared margin is counted only once.
+        while self.pending:
+            lo, hi = self.pending[0]
+            count = 1
+            for next_lo, next_hi in self.pending[1:]:
+                if next_lo > hi + 2 * OBJECT_PAD:
+                    break
+                hi = next_hi
+                count += 1
+            if self.total < hi + 2 * OBJECT_PAD + GAP_ROWS:
+                break
+            if self.run_lo is not None and self.run_lo <= hi + 2 * OBJECT_PAD:
+                break
+            del self.pending[:count]
+            first = max(self._history_first, self.batch_valid_from, batch.first_row)
+            if lo < first:
+                continue
+            started = self.row_time(lo)
+            if started is not None and started < batch.started_at:
+                continue
+            start = (max(first, lo - OBJECT_PAD) + 1) & ~1
+            stop = (hi + OBJECT_PAD + 1) & ~1
+            rows = self._rows(start, stop - start)
+            _, _, stats, _ = self._object_labels(rows)
+            boxes = [(int(y), int(y + h)) for x, y, w, h, area in stats[1:]
+                     if area >= MIN_AREA and h >= MIN_ROWS
+                     and x >= EDGE_OLD and x + w <= X1 - X0 - EDGE_OLD
+                     and y > 0 and y + h < len(rows)
+                     and lo <= start + y + h // 2 < hi]
+            for strip, occupied, grains in self._batch_strips(rows, boxes):
+                reason = batch.add(strip, occupied, grains)
+                if reason:
+                    print(f"  камера: накопительный кадр готов, {reason}, {batch.progress()}")
+                    return [batch.finish(self._bg_fill(0, FRAME_HEIGHT))]
+        return []
+
+    @staticmethod
+    def _batch_strips(rows, boxes):
+        if not boxes:
+            return
+        occupied = np.zeros(len(rows), dtype=bool)
+        for lo, hi in boxes:
+            occupied[lo:hi] = True
+        # Include one real row around the grains, align both bounds to the
+        # sensor's two-row parity, and merge any overlapping strips.
+        changes = np.flatnonzero(np.diff(np.r_[False, occupied, False]))
+        strips = []
+        for lo, hi in zip(changes[::2], changes[1::2]):
+            lo = max(0, lo - 1) & ~1
+            hi = min(len(rows), (hi + 2) & ~1)
+            if strips and lo <= strips[-1][1]:
+                strips[-1] = strips[-1][0], hi
+            else:
+                strips.append((lo, hi))
+        for lo, hi in strips:
+            grains = sum(lo <= y < hi for y, _ in boxes)
+            yield rows[lo:hi].copy(), int(occupied[lo:hi].sum()), grains
 
     def _store_piece(self, piece, touch, t_end, lag):
         """Store an immutable camera block and maintain its absolute row origin.
@@ -717,6 +839,19 @@ class ObjectDetector:
                 return self.piece_pipeline[index]
         return 0.0, 0.0
 
+    def _object_labels(self, rows):
+        d = rows[:, X0:X1].astype(np.int16) - self.full_bg[X0:X1].astype(
+            np.int16)
+        d -= _row_median(d[:, ::8])
+        np.abs(d, out=d)
+        # Сортировка ждёт эту вырезку: максимум по каналам срезами вместо
+        # .any(axis=2) - 0,1 мс вместо 1,7.
+        mask = ((np.maximum(np.maximum(d[..., 0], d[..., 1]), d[..., 2]) > TH)
+                .astype(np.uint8) * 255)
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, self.ker_open)
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, self.ker_close)
+        return cv2.connectedComponentsWithStats(mask, connectivity=8)
+
     def extract_objects(self, lo, hi):
         """
         Предметы серии строк [lo, hi) - по одному на каждый.
@@ -738,20 +873,9 @@ class ObjectDetector:
         stop = min(self.total, hi + OBJECT_PAD)
         rows = self._rows(start, stop - start)
 
-        d = rows[:, X0:X1].astype(np.int16) - self.full_bg[X0:X1].astype(
-            np.int16)
-        d -= _row_median(d[:, ::8])
-        np.abs(d, out=d)
-        # Сортировка ждёт эту вырезку: максимум по каналам срезами вместо
-        # .any(axis=2) - 0,1 мс вместо 1,7.
-        mask = ((np.maximum(np.maximum(d[..., 0], d[..., 1]), d[..., 2]) > TH)
-                .astype(np.uint8) * 255)
-        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, self.ker_open)
-        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, self.ker_close)
-
         if CENTER_VALVE_TIMING:
             from .stream_detector import set_center_time
-        n, lab, st, centroids = cv2.connectedComponentsWithStats(mask, connectivity=8)
+        n, lab, st, centroids = self._object_labels(rows)
         found, at_edge = [], 0
         for i in range(1, n):
             x, y, w, h, area = (int(v) for v in st[i])
@@ -961,6 +1085,7 @@ class LineCamera:
     dark2 = None                # (2, 2048, 3) uint8 - чёрное по рядам, или None
     flat2 = None                # (2, 2048, 3) float32 - выравнивание, или None
     _tiles = {}
+    white_balance = DEFAULT_WHITE_BALANCE
     ccm = None                  # 3x3 float32 для BGR или None
     tap_max = FLAT_PIECES       # сколько порций копить в tap
 
@@ -971,7 +1096,12 @@ class LineCamera:
         self._peak_band = None
         self._peak_gain = None
         self.frames = queue.Queue(maxsize=QUEUE_SIZE)
+        self._calibration_frames = None
+        self.calibration_discarded = 0
         self.errors = {}
+        self.capture_error = None
+        self.capture_late = 0
+        self.capture_timeout_ms = int(LINES / FIXED_RATE * 2000 + 5000)
         self.grabbed = 0
         self.dropped = 0
         self.gap_sum = self.gap_max = self.call_sum = 0.0
@@ -980,7 +1110,6 @@ class LineCamera:
         self.lag_n = self.lag_late = 0
         self.lag_sum = self.lag_max = 0.0
         self.gap_n = 0
-        self.rate_warned = False
         self.recoveries = 0
         self.sort_errors = 0
         self.objects = 0
@@ -1020,9 +1149,16 @@ class LineCamera:
         self._latest = None
         self._latest_id = 0
         self._wanted_after = 0
+        try:
+            self._batch_settings = BatchSettings.from_config(
+                _flat_settings().get("capture_batch", {}), FRAME_HEIGHT)
+        except ValueError as exc:
+            raise CameraError(str(exc)) from exc
+        self._batch = None
         self._lock = threading.Lock()
         self._running = False
         self._threads = []
+        self._detector_ready = threading.Event()
 
         # График: плоские массивы R,G,B по пикселям, готовые к отправке.
         self._live_graph = None
@@ -1037,12 +1173,11 @@ class LineCamera:
         """Start fresh timing counters for the next sorting session."""
         self.pipeline_pending_max = 0
         self.pipeline_metrics = {key: 0 for stage in
-            ('cam_queue', 'cam_age', 'graph', 'feed', 'feed_cpu')
+            ('cam_sdk', 'cam_host', 'cam_interval', 'cam_correct',
+             'cam_queue', 'cam_age', 'graph', 'feed', 'feed_cpu')
             for key in (stage + '_n', stage + '_sum_ns', stage + '_max_ns')}
 
     def _measure_pipeline(self, stage, ns):
-        if not PIPELINE_TIMING:
-            return
         data = self.pipeline_metrics
         data[stage + '_n'] += 1
         data[stage + '_sum_ns'] += ns
@@ -1132,60 +1267,72 @@ class LineCamera:
         ksj.KSJ_CaptureSetTimeOut.argtypes = (c_int, c_uint)
         return ksj
 
-    def _apply_settings(self, ksj, *, report_gain=False):
-        """
-        Все настройки съёмки. Вызывается при открытии и повторно после
-        ошибки захвата: SDK на сбое передачи может переинициализировать
-        устройство, и тогда выдержка, усиление и чёрный уровень молча
-        возвращаются к заводским - картинка меняется, и детекция слепнет.
-        """
-        ksj.KSJ_TriggerModeSet(IDX, TRIGGER_MODE)
-        ksj.KSJ_SetFixedFrameRateEx(IDX, FIXED_RATE)
-        ksj.KSJ_ExposureTimeSet(IDX, EXPOSURE_MS)
-        ksj.KSJ_CaptureSetFieldOfViewEx(IDX, 0, 0, SENSOR_WIDTH, SENSOR_ROWS,
-                                        0, 0, LINES)
-        ksj.KSJ_CaptureSetTimeOut(IDX, int(LINES / FIXED_RATE * 2000 + 5000))
+    def _apply_settings(self, ksj):
+        """Apply and verify the capture settings before using a frame buffer."""
+        _check_sdk("KSJ_TriggerModeSet", ksj.KSJ_TriggerModeSet(IDX, TRIGGER_MODE))
+        _check_sdk(f"KSJ_SetFixedFrameRateEx({FIXED_RATE:g})",
+                   ksj.KSJ_SetFixedFrameRateEx(IDX, FIXED_RATE))
+        _check_sdk(f"KSJ_ExposureTimeSet({EXPOSURE_MS * 1000:g} мкс)",
+                   ksj.KSJ_ExposureTimeSet(IDX, EXPOSURE_MS))
+        _check_sdk("KSJ_CaptureSetFieldOfViewEx", ksj.KSJ_CaptureSetFieldOfViewEx(
+            IDX, 0, 0, SENSOR_WIDTH, SENSOR_ROWS, 0, 0, LINES))
+        _check_sdk("KSJ_CaptureSetTimeOut",
+                   ksj.KSJ_CaptureSetTimeOut(IDX, self.capture_timeout_ms))
 
-        # Усиление и чёрный уровень по сегментам сенсора. Без этого кадр
-        # может оказаться чёрным, а ряды - отличаться по яркости.
-        # Уровень чёрного: авто сенсора обрезало тёмное в 0 (замер с
-        # закрытым объективом давал 0 во всех каналах), и тёмные предметы
-        # теряли цвет. Поэтому его можно задать числом: camera.black_level,
-        # подбирается ./run.sh camera --black-sweep.
         cfg = _flat_settings()
-        gain = GAIN if cfg.get("gain") is None else int(cfg["gain"])
+        gain = _gain_to_sdk(GAIN if cfg.get("gain") is None else cfg["gain"])
         black = cfg.get("black_level")
-        segs = c_int()
-        gain = _gain_to_sdk(gain)
-        segments_rc = ksj.KSJ_AWAIBA_GetSegmentNum(IDX, byref(segs))
-        gain_codes = []
-        if segments_rc >= 0:
-            for sgm in range(segs.value):
-                gain_codes.append(ksj.KSJ_AWAIBA_SetGain(IDX, sgm, gain))
-                if black is None:
-                    ksj.KSJ_AWAIBA_AutoBlackLevel(IDX, sgm)
-                else:
-                    ksj.KSJ_AWAIBA_SetBlackLevel(IDX, sgm, int(black))
+        segments = _read_sdk(ksj, "KSJ_AWAIBA_GetSegmentNum")
+        if segments <= 0:
+            raise CameraError(f"SDK вернул число сегментов {segments}")
+        for seg in range(segments):
+            _check_sdk(f"KSJ_AWAIBA_SetGain({seg}, {gain})",
+                       ksj.KSJ_AWAIBA_SetGain(IDX, seg, gain))
+            if black is None:
+                _check_sdk(f"KSJ_AWAIBA_AutoBlackLevel({seg})",
+                           ksj.KSJ_AWAIBA_AutoBlackLevel(IDX, seg))
+            else:
+                _check_sdk(f"KSJ_AWAIBA_SetBlackLevel({seg}, {black})",
+                           ksj.KSJ_AWAIBA_SetBlackLevel(IDX, seg, int(black)))
         sens = cfg.get("sensitivity")
-        if sens is not None and hasattr(ksj, "KSJ_SensitivitySetMode"):
-            ksj.KSJ_SensitivitySetMode(IDX, int(sens))
+        if sens is not None:
+            setter = getattr(ksj, "KSJ_SensitivitySetMode", None)
+            if setter is None:
+                raise CameraError("в SDK отсутствует KSJ_SensitivitySetMode")
+            _check_sdk(f"KSJ_SensitivitySetMode({sens})", setter(IDX, int(sens)))
 
-        if report_gain:
-            reported = []
-            if hasattr(ksj, "KSJ_AWAIBA_GetGain"):
-                for sgm in range(len(gain_codes)):
-                    value = c_int()
-                    rc = ksj.KSJ_AWAIBA_GetGain(IDX, sgm, byref(value))
-                    reported.append(value.value if rc >= 0 else f"ошибка {rc}")
-            print(f"  камера: gain={gain}, сегменты={segs.value} (код {segments_rc}), "
-                  f"Set={gain_codes}, Get SDK={reported}, black_level={black}, "
-                  f"sensitivity={sens}")
-        return gain, len(gain_codes)
+        shape = _capture_format(ksj, LINES)
+        trigger = _read_sdk(ksj, "KSJ_TriggerModeGet")
+        rate = _read_sdk(ksj, "KSJ_GetFixedFrameRateEx", value_type=c_float)
+        exposure = _read_sdk(ksj, "KSJ_ExposureTimeGet", value_type=c_float)
+        gains = [_read_sdk(ksj, "KSJ_AWAIBA_GetGain", seg) for seg in range(segments)]
+        levels = [_read_sdk(ksj, "KSJ_AWAIBA_GetBlackLevel", seg) for seg in range(segments)]
+        read_sens = _read_sdk(ksj, "KSJ_SensitivityGetMode") if sens is not None else None
+        print(f"  камера: задано / SDK | trigger={TRIGGER_MODE}/{trigger}, "
+              f"частота={FIXED_RATE:g}/{rate:.3f} считываний/с, "
+              f"выдержка={EXPOSURE_MS * 1000:g}/{exposure * 1000:.2f} мкс, "
+              f"порция={shape[0]}×{shape[1]}, {shape[2]} бит/пиксель, 8 бит/канал, "
+              f"gain={gain}/{[255 - value for value in gains]} (SDK {gains}), "
+              f"black_level={black}/{levels}, sensitivity={sens}/{read_sens}")
+
+        if trigger != TRIGGER_MODE or not math.isclose(rate, FIXED_RATE, abs_tol=0.1):
+            raise CameraError("SDK вернул другой режим триггера или частоту")
+        # The SDK rounds the exposure to supported sensor increments.
+        if not math.isfinite(exposure) or exposure <= 0 or abs(exposure - EXPOSURE_MS) > 0.005:
+            raise CameraError(f"SDK вернул выдержку {exposure * 1000:.2f} мкс "
+                              f"при заданных {EXPOSURE_MS * 1000:g} мкс")
+        if any(value != 255 - gain for value in gains):
+            raise CameraError(f"SDK вернул gain {gains}, ожидалось {255 - gain} по сегментам")
+        if black is not None and any(value != int(black) for value in levels):
+            raise CameraError(f"SDK вернул black_level {levels}, ожидалось {black} по сегментам")
+        if sens is not None and read_sens != int(sens):
+            raise CameraError(f"SDK вернул sensitivity={read_sens}, ожидалось {sens}")
+        self.capture_rate = rate
+        self.exposure_ms = exposure
+        return gain, segments, shape
 
     def _cycle_gain_on_open(self, gain, segments):
         """Run the tested gain transition before publishing captured rows."""
-        if not segments:
-            raise CameraError("не удалось определить сегменты для смены усиления")
         ksj = self.ksj
         native = self.native_capture
         shape = (self.height, self.width, self.channels)
@@ -1202,9 +1349,11 @@ class LineCamera:
                     rc, frame = native.acquire(IDX, shape)
                 else:
                     rc = ksj.KSJ_CaptureRgbData(IDX, buf)
-                    if rc >= 0:
+                    if rc == 0:
                         frame = np.frombuffer(buf, np.uint8).reshape(shape).copy()
-                if rc < 0:
+                if rc != 0:
+                    if rc not in DISCARD_FRAME_CODES:
+                        _check_sdk("KSJ_CaptureRgbData при смене gain", rc)
                     errors[rc] = errors.get(rc, 0) + 1
                 else:
                     last = frame
@@ -1215,184 +1364,198 @@ class LineCamera:
             return last
 
         def set_gain(value):
-            codes = [ksj.KSJ_AWAIBA_SetGain(IDX, seg, value)
-                     for seg in range(segments)]
-            if any(rc < 0 for rc in codes):
-                raise CameraError(f"SDK отклонил gain={value}: Set={codes}")
+            for seg in range(segments):
+                _check_sdk(f"KSJ_AWAIBA_SetGain({seg}, {value})",
+                           ksj.KSJ_AWAIBA_SetGain(IDX, seg, value))
 
         before = drain()
         temporary = 255 if gain < 255 else 0
         try:
             set_gain(temporary)
             drain()
-        finally:
-            set_gain(gain)
+        except (Exception, KeyboardInterrupt):
+            try:
+                set_gain(gain)
+            except CameraError as exc:
+                print(f"  камера: после сбоя не восстановилось усиление: {exc}")
+            raise
+        set_gain(gain)
+        gains = [_read_sdk(ksj, "KSJ_AWAIBA_GetGain", seg) for seg in range(segments)]
+        if any(value != 255 - gain for value in gains):
+            raise CameraError(f"после цикла SDK вернул gain {gains}, ожидалось {255 - gain}")
         after = drain()
         bgr_before = before[:, X0:X1].mean(axis=(0, 1)).round(1).tolist()
         bgr_after = after[:, X0:X1].mean(axis=(0, 1)).round(1).tolist()
         print(f"  камера: цикл усиления {gain} → {temporary} → {gain}; "
               f"B G R до {bgr_before}, после {bgr_after}")
 
+    def _initialize_sdk(self, ksj):
+        if self.ksj is not None:
+            raise CameraError("камера уже открыта")
+        _check_sdk("KSJ_Init", ksj.KSJ_Init())
+        self.ksj = ksj
+        self.capture_error = None
+        try:
+            count = ksj.KSJ_DeviceGetCount()
+            if count < 0:
+                _check_sdk("KSJ_DeviceGetCount", count)
+            if count <= IDX:
+                raise CameraError(f"камера {IDX} не найдена (устройств: {count})")
+
+            # Linux KSJ_Init opens the USB devices. KSJ_Open can try to open
+            # them a second time and fail even when capture is available.
+            if sys.platform == "win32" and hasattr(ksj, "KSJ_Open"):
+                ksj.KSJ_Open(IDX)
+        except (Exception, KeyboardInterrupt):
+            self.close()
+            raise
+
     def open(self):
         ksj = self._load()
         backend = (_LOG_CONFIG.get("camera") or {}).get("capture_backend", "python")
-        self.native_capture = None
+        native = None
         if backend == "cpp":
             from .backends.cpp_capture_backend import NativeCapture
-            self.native_capture = NativeCapture(ksj)
+            native = NativeCapture(ksj)
         elif backend != "python":
             raise CameraError(f"неизвестный camera.capture_backend: {backend!r}")
-        print(f"  камера: захват backend={backend}")
-        ksj.KSJ_Init()
+        print(f"  камера: захват backend={backend}, SDK={os.path.join(SDK_DIR, LIB)}")
+        self._initialize_sdk(ksj)
+        self.native_capture = native
+        try:
+            gain, segments, shape = self._apply_settings(ksj)
+            self.width, self.height, bits = shape
+            self.channels = bits // 8
+            if self.native_capture and bits != 24:
+                raise CameraError(f"C++ захват ожидает BGR24, SDK вернул {bits} бит")
 
-        if ksj.KSJ_DeviceGetCount() < 1:
-            ksj.KSJ_UnInit()
-            raise CameraError("камера не найдена (питание, USB3-порт, udev)")
-
-        # В восьмой версии библиотеки устройство открывается явно,
-        # в шестой это происходило само. Вызов безвреден для обеих.
-        if hasattr(ksj, "KSJ_Open"):
-            ksj.KSJ_Open(IDX)
-
-        gain, gain_segments = self._apply_settings(ksj, report_gain=True)
-        piece_sec = LINES / FIXED_RATE
-
-        w, h, bits = c_int(), c_int(), c_int()
-        ksj.KSJ_CaptureGetSizeEx(IDX, byref(w), byref(h), byref(bits))
-        self.width, self.height = w.value, h.value
-        self.channels = bits.value // 8
-        if self.width <= 0 or self.height <= 0:
-            ksj.KSJ_UnInit()
-            raise CameraError(f"камера вернула размер {self.width}x{self.height}")
-
-        if self.native_capture and bits.value != 24:
-            if hasattr(ksj, "KSJ_Close"):
-                ksj.KSJ_Close(IDX)
-            ksj.KSJ_UnInit()
-            raise CameraError(f"C++ захват ожидает BGR24, SDK вернул {bits.value} бит")
-        self.ksj = ksj
-        self.piece_sec = piece_sec
-        self.group = max(1, -(-PROC_ROWS // self.height))
-        self.chunk_rows = self.height * self.group
-        print(f"  камера: порция {self.width}x{self.height} "
-              f"({piece_sec*1000:.1f} мс), {ROWS_PER_SEC:.0f} строк/с"
-              + (f"; детектору - блоками по {self.group} порции "
-                 f"({self.chunk_rows} строк, {piece_sec*self.group*1000:.1f}"
-                 f" мс)" if self.group > 1 else ""))
-        if _flat_settings().get("gain_cycle_on_open") is True:
-            try:
-                self._cycle_gain_on_open(gain, gain_segments)
-            except (Exception, KeyboardInterrupt):
-                self.close()
-                raise
+            self.piece_sec = LINES / self.capture_rate
+            self.group = max(1, -(-PROC_ROWS // self.height))
+            self.chunk_rows = self.height * self.group
+            print(f"  камера: порция {self.width}x{self.height} "
+                  f"({self.piece_sec*1000:.3f} мс), "
+                  f"{self.capture_rate * SENSOR_ROWS:.0f} строк/с"
+                  + (f", детектору блоками по {self.group} порции "
+                     f"({self.chunk_rows} строк)" if self.group > 1 else ""))
+            if _flat_settings().get("gain_cycle_on_open") is True:
+                self._cycle_gain_on_open(gain, segments)
+        except (Exception, KeyboardInterrupt):
+            self.close()
+            raise
 
     def close(self):
         self._running = False
-        for t in self._threads:
-            t.join(timeout=2.0)
-        self._threads = []
+        deadline = time.monotonic() + self.capture_timeout_ms / 1000 + 1.0
+        for thread in self._threads:
+            thread.join(timeout=max(0.0, deadline - time.monotonic()))
+        self._threads = [thread for thread in self._threads if thread.is_alive()]
+        if self._threads:
+            names = ", ".join(thread.name for thread in self._threads)
+            raise CameraError(f"SDK оставлен открытым, ожидаются потоки: {names}")
         if self.ksj is not None:
-            if hasattr(self.ksj, "KSJ_Close"):
+            if sys.platform == "win32" and hasattr(self.ksj, "KSJ_Close"):
                 self.ksj.KSJ_Close(IDX)
-            self.ksj.KSJ_UnInit()
+            _check_sdk("KSJ_UnInit", self.ksj.KSJ_UnInit())
             self.ksj = None
 
     # --- потоки ---------------------------------------------------------
 
-    def _check_rate(self):
-        """
-        Держит ли камера заданную частоту.
-
-        Если порция приходит заметно реже, чем по расчёту, камера не
-        успевает и отдаёт не каждый кадр: строки между порциями теряются, а
-        предметы на стыках режутся. Снаружи этого не видно никак - картинка
-        выглядит нормально, пока через стык не проедет предмет. Поэтому
-        проверяем сами и говорим прямо.
-        """
-        if self.rate_warned or self.gap_n < 50 or self.gap_n % 50:
-            return
-        cycle = (self.call_sum + self.gap_sum) / self.gap_n
-        expect = self.piece_sec * 1000
-        if cycle > expect * 1.3:
-            real = LINES / cycle * 1000
-            print(f"  камера: порция приходит раз в {cycle:.1f} мс вместо "
-                  f"{expect:.1f} - камера не держит FIXED_RATE = "
-                  f"{FIXED_RATE:.0f} и пропускает кадры, предметы на стыках "
-                  f"порций будут резаться. Реально выходит {real:.0f} "
-                  f"считываний в секунду: снизьте FIXED_RATE до этого "
-                  f"значения или ниже (проверка: gapcheck.py --sweep)")
-            self.rate_warned = True
-
     def _grabber(self):
-        """Только забирает порции и кладёт в очередь, без обработки."""
+        try:
+            self._capture_loop()
+        except Exception as exc:
+            self.capture_error = str(exc) or type(exc).__name__
+            self._running = False
+            print(f"  камера: захват остановлен: {self.capture_error}")
+            raise
+
+    def _capture_loop(self):
+        ksj = self.ksj
         native = self.native_capture
         shape = (self.height, self.width, self.channels)
         buf = None if native else create_string_buffer(self.width * self.height * self.channels)
         seq = 0
         skip = SKIP_PIECES
-        last_end = None
-        failed = False          # была ошибка, ждём первую удачную порцию
-        last_good_piece = None  # сырая порция до сбоя
-        level_check = False     # сравнить яркость после восстановления
-        piece_sec = LINES / FIXED_RATE
-        prev_true = None        # когда на самом деле снята прошлая порция
-        acc, acc_lag = [], 0.0  # порции, копящиеся в блок для детектора
+        last_end = last_success = None
+        gap_pending = recovering = False
+        last_good_piece = None
+        level_check = False
+        piece_sec = self.piece_sec
+        prev_true = None
+        acc, acc_lag = [], 0.0
         while self._running:
             t0 = time.perf_counter()
-            if last_end is not None and not skip:
-                # Время между возвратом из захвата и следующим захватом.
-                # Если камера снимает только во время вызова, строки за это
-                # время теряются, и предметы на стыках порций режутся.
-                g = (t0 - last_end) * 1000
-                self.gap_sum += g
-                self.gap_n += 1
-                self.gap_max = max(self.gap_max, g)
+            host = t0 - last_end if last_end is not None else 0.0
             if native:
                 rc, piece = native.acquire(IDX, shape)
             else:
-                rc = self.ksj.KSJ_CaptureRgbData(IDX, buf)
+                rc = ksj.KSJ_CaptureRgbData(IDX, buf)
             last_end = time.perf_counter()
-            t_end = time.monotonic()        # для сортировки, см. row_time
-            if not skip:
-                self.call_sum += (last_end - t0) * 1000
-                self._check_rate()
-            if rc < 0:
+            t_end = time.monotonic()
+            if not self._running:
+                break
+            call = last_end - t0
+            if host and not skip:
+                self.gap_sum += host * 1000
+                self.gap_n += 1
+                self.gap_max = max(self.gap_max, host * 1000)
+                self.call_sum += call * 1000
+            self._measure_pipeline("cam_sdk", int(call * 1e9))
+            if host:
+                self._measure_pipeline("cam_host", int(host * 1e9))
+
+            if rc != 0:
                 prev_true = None
                 acc.clear()
+                if not gap_pending:
+                    seq += 1
+                    gap_pending = True
                 self.errors[rc] = self.errors.get(rc, 0) + 1
-                if self.errors[rc] in (1, 100, 1000):
+                if self.errors[rc] in (1, 10, 100, 1000):
                     print(f"  камера: ошибка захвата {rc} "
                           f"(всего {self.errors[rc]})")
-                failed = True
-                continue
-            if failed:
-                # Первая удачная порция после сбоя. SDK мог переоткрыть
-                # устройство с заводскими настройками - ставим свои заново,
-                # снова пропускаем порции на прогрев и сообщаем детектору
-                # о разрыве потока, чтобы он не склеил строки до и после.
-                failed = False
-                self.recoveries += 1
-                self._apply_settings(self.ksj)
+                # Bad sensor frame, invalid transfer or empty frame. The SDK
+                # calls for dropping this frame and continuing the capture.
+                if rc in DISCARD_FRAME_CODES:
+                    continue
+                if recovering:
+                    raise CameraError(f"после восстановления снова ошибка SDK {rc}")
+
+                print(f"  камера: проверка настроек после ошибки SDK {rc}")
+                _, _, actual_shape = self._apply_settings(ksj)
+                if actual_shape != (self.width, self.height, self.channels * 8):
+                    raise CameraError(f"после сбоя изменился формат порции: {actual_shape}")
                 skip = SKIP_PIECES
-                seq += 1
-                level_check = True
-                print(f"  камера: после ошибки захвата настройки применены "
-                      f"заново (восстановление {self.recoveries})")
+                recovering = True
                 continue
-            # Первые порции после открытия камера отдаёт неустоявшимися:
-            # в сыром дампе видно, как на 23-й паре строк чётные столбцы
-            # разом проседают на 40 процентов. Если фон уже лежит в файле,
-            # сбор фона порции не забирает, и этот мусор уходит прямо
-            # детектору - он видит огромное отличие от фона и находит
-            # несуществующий объект. Поэтому выбрасываем их здесь, до всех
-            # потребителей сразу.
+
+            if last_success is not None:
+                interval = last_end - last_success
+                self._measure_pipeline("cam_interval", int(interval * 1e9))
+                if interval > piece_sec * 1.5:
+                    self.capture_late += 1
+                    if self.capture_late in (1, 10, 100, 1000):
+                        print(f"  камера: интервал успешных захватов {interval * 1000:.3f} мс "
+                              f"при периоде {piece_sec * 1000:.3f} мс "
+                              f"(всего длинных {self.capture_late}), "
+                              f"последний вызов SDK {call * 1000:.3f} мс, "
+                              f"пауза до вызова {host * 1000:.3f} мс")
+            last_success = last_end
+
+            # Первые порции после открытия или восстановления нестабильны.
             if skip:
                 prev_true = None
                 skip -= 1
                 if skip == 0:
-                    print(f"  камера: пропущено {SKIP_PIECES} порций "
-                          f"на прогрев")
+                    print(f"  камера: пропущено {SKIP_PIECES} порций на прогрев")
                 continue
+            gap_pending = False
+            if recovering:
+                recovering = False
+                level_check = True
+                self.recoveries += 1
+                print(f"  камера: после ошибки настройки подтверждены, "
+                      f"захват восстановлен ({self.recoveries})")
 
             # Когда порция снята на самом деле. Камера снимает по своим
             # часам, ровно раз в piece_sec, а не когда её спросили. Если
@@ -1406,7 +1569,6 @@ class LineCamera:
             # свежую камера ждёт почти всю порцию, накопленную отдаёт
             # сразу. Свежая - время возврата и есть время съёмки, у
             # накопленной оно на одну порцию позже предыдущей.
-            call = last_end - t0
             if (prev_true is None or call >= piece_sec * 0.5
                     or t_end < prev_true + piece_sec):
                 t_true = t_end
@@ -1458,24 +1620,27 @@ class LineCamera:
             lag = acc_lag
             acc = []
             seq += 1
+            process_started = time.perf_counter_ns()
             piece = self.process(piece)
-            rec = diag.current()
+            self._measure_pipeline("cam_correct", time.perf_counter_ns() - process_started)
+            calibration = self._calibration_frames
+            rec = diag.current() if calibration is None else None
             if rec is not None:
                 try:
                     rec.capture(seq, piece, t_true, lag, t_end)
                 except Exception as e:
                     rec.error(e)
+            output = self.frames if calibration is None else calibration
             try:
-                # Номер порции нужен детектору: по пропуску в нумерации он
-                # понимает, что поток разорвался, и сбрасывает окно.
-                self.frames.put_nowait((seq, piece, t_true, lag,
-                                        time.perf_counter_ns()))
+                output.put_nowait((seq, piece, t_true, lag, time.perf_counter_ns()))
             except queue.Full:
-                self.dropped += 1
-                if self.dropped in (1, 10, 100, 1000):
-                    print(f"  камера: детекция не успевает, порция потеряна "
-                          f"(всего {self.dropped}); "
-                          f"увеличьте LINES или уменьшите FIXED_RATE")
+                if calibration is not None:
+                    self.calibration_discarded += 1
+                else:
+                    self.dropped += 1
+                    if self.dropped in (1, 10, 100, 1000):
+                        print(f"  камера: очередь детектора заполнена, "
+                              f"блок потерян (всего {self.dropped})")
 
     def _detector(self, background):
         if STREAM_TRACKING:
@@ -1495,12 +1660,17 @@ class LineCamera:
         )
     
         self.detector = det
+        det.batch_enabled = self._batch_settings is not None
         print(f"  буфер {det.buf_pieces} порций = "
               f"{det.buf_pieces * self.chunk_rows} строк "
               f"({det.buf_pieces * self.chunk_rows / ROWS_PER_SEC * 1000:.0f} мс), "
               f"серия рвётся на {GAP_ROWS} пустых строках")
         det.on_run = lambda lo, hi: self._on_run(det, lo, hi)
         expected = None
+        self._calibration_frames = None
+        print(f"  камера: блоков, пропущенных при подготовке фона: "
+              f"{self.calibration_discarded}")
+        self._detector_ready.set()
         while self._running:
             try:
                 seq, piece, t_end, lag, queued_ns = self.frames.get(timeout=1.0)
@@ -1512,9 +1682,9 @@ class LineCamera:
             queue_wait_ns = max(0, detector_start_ns - queued_ns)
             camera_age_ns = max(0, int((time.monotonic() - t_end) * 1e9)) if t_end is not None else 0
             pending = self.frames.qsize()
-            self._measure_pipeline('cam_queue', queue_wait_ns)
-            self._measure_pipeline('cam_age', camera_age_ns)
             if PIPELINE_TIMING:
+                self._measure_pipeline('cam_queue', queue_wait_ns)
+                self._measure_pipeline('cam_age', camera_age_ns)
                 self.pipeline_pending_max = max(self.pipeline_pending_max, pending)
             det._source_queue_wait_ms = queue_wait_ns / 1e6
             det._source_camera_age_ms = camera_age_ns / 1e6
@@ -1532,6 +1702,8 @@ class LineCamera:
             if PIPELINE_TIMING:
                 self._measure_pipeline('graph', time.perf_counter_ns() - graph_start_ns)
             det.frames_enabled = _object_sink is None
+            batch = self._batch if det.frames_enabled else None
+            det.batch = batch
             if not _detect_enabled:
                 if getattr(det, "_stream_mode", False):
                     det.reset_stream()
@@ -1568,8 +1740,10 @@ class LineCamera:
                               f"mono_start_ns={feed_start_mono_ns} "
                               f"mono_end_ns={feed_end_mono_ns}")
             for frame in results:
-                self.objects += 1
                 with self._lock:
+                    if det.batch_enabled and batch is not self._batch:
+                        continue
+                    self.objects += 1
                     self._latest = frame
                     self._latest_id = self.objects
                 print(f"  камера: объект {self.objects}, "
@@ -1783,12 +1957,24 @@ class LineCamera:
 
     # --- фон ------------------------------------------------------------
 
-    def _collect_background(self):
+    def _collect_background(self, frames):
         """
         Медиана строк пустой ленты, на всю ширину сенсора.
         Полоса поиска X0..X1 получается из неё срезом, поэтому
         рассогласования ширины быть не может.
         """
+        def read_piece():
+            deadline = time.monotonic() + self.piece_sec * 6 + 10
+            while self._running:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                try:
+                    return frames.get(timeout=min(0.1, remaining))[1]
+                except queue.Empty:
+                    pass
+            raise CameraError(self.capture_error or "камера не отдаёт данные при сборе фона")
+
         want = (self.width, self.channels)
         bg_file = calibration_input(BG_FILE)
         bg_rows_file = bg_file.with_name(BG_ROWS_FILE.name)
@@ -1808,7 +1994,7 @@ class LineCamera:
                 # кадра, причём молча. Дешевле пересобрать, чем ловить потом.
                 # В очереди лежат пары (номер порции, строки) - номер нужен
                 # детектору, чтобы замечать разрывы потока.
-                piece = self.frames.get(timeout=self.piece_sec * 6 + 10)[1]
+                piece = read_piece()
                 now = np.median(piece, axis=0).astype(np.int16)
                 diff = np.abs(now - bg.astype(np.int16))[X0:X1].mean()
                 if diff <= BG_MAX_DRIFT:
@@ -1832,10 +2018,7 @@ class LineCamera:
         rows = 0
         cal = []
         while rows < BG_ROWS:
-            try:
-                piece = self.frames.get(timeout=self.piece_sec * 6 + 10)[1]
-            except queue.Empty:
-                raise CameraError("камера не отдаёт данные при сборе фона")
+            piece = read_piece()
             cal.append(piece)
             rows += piece.shape[0]
         rows_bg = np.vstack(cal)[:BG_ROWS]
@@ -1856,8 +2039,8 @@ class LineCamera:
 
     def process(self, piece):
         """
-        Вычесть чёрное, применить fixed-выравнивание, затем цветовую
-        матрицу. Peak-выравнивание выполняется после матрицы в полосе HMI.
+        Вычесть чёрное, применить fixed-выравнивание, баланс белого и CCM.
+        Peak-выравнивание выполняется после цветовых поправок в полосе HMI.
         Снимок (--snap) и детектор используют одни и те же поправки.
         """
         raw = piece
@@ -1870,9 +2053,11 @@ class LineCamera:
             piece = cv2.multiply(piece, self._tile("flat", self.flat2, n),
                                  dtype=cv2.CV_8U)
         if self.ccm is not None:
-            # Каждый канал - смесь трёх: убирает перекрёстную
-            # чувствительность фильтров сенсора.
+            # Множители WB учтены в столбцах CCM, чтобы округлять один раз.
             piece = cv2.transform(piece, self.ccm)
+        elif self.white_balance != DEFAULT_WHITE_BALANCE:
+            r, g, b = self.white_balance
+            piece = cv2.multiply(piece, (b, g, r, 0.0))
         if self._peak_profile is not None:
             band = valve_flat_band(piece.shape[1])
             if band != self._peak_band:
@@ -1908,9 +2093,26 @@ class LineCamera:
             self._tiles[key] = t
         return t
 
+    def _set_color(self, white_balance, matrix):
+        if (not isinstance(white_balance, (list, tuple)) or len(white_balance) != 3
+                or any(type(gain) not in (int, float) or not 0.01 <= gain <= 5
+                       for gain in white_balance)):
+            raise CameraError("camera.white_balance: нужны три множителя R G B от 0.01 до 5")
+        gains = tuple(float(gain) for gain in white_balance)
+        if gains != DEFAULT_WHITE_BALANCE and self.channels != 3:
+            raise CameraError("camera.white_balance: нужен трёхканальный захват")
+        rgb = transform = None
+        if matrix is not None:
+            rgb = np.asarray(matrix, dtype=np.float32).reshape(3, 3)
+            weighted = rgb * gains
+            transform = np.ascontiguousarray(weighted[::-1, ::-1], dtype=np.float32)
+        self.white_balance = gains
+        self.ccm = transform
+        return rgb
+
     def _load_color(self, cfg):
-        """Чёрное и цветовая матрица - по настройкам camera."""
-        self.dark2 = self.ccm = None
+        """Загрузить темновую и цветовые поправки из секции camera."""
+        self.dark2 = None
         self._tiles = {}
         if cfg.get("dark_subtract"):
             dark_file = calibration_input(DARK_FILE)
@@ -1924,20 +2126,22 @@ class LineCamera:
                 print(f"  вычитание чёрного ВКЛЮЧЕНО, но нет {DARK_FILE} - "
                       f"снимите: ./run.sh camera --dark")
         m = cfg.get("ccm")
-        if m is not None:
-            if m == "sdk":
-                m9 = (c_float * 9)()
-                if self.ksj.KSJ_ColorCorrectionMatrixGet(IDX, m9) < 0:
-                    print("  цветовая матрица: SDK её не отдал, без неё")
-                    return
+        if isinstance(m, str) and m == "sdk":
+            m9 = (c_float * 9)()
+            if self.ksj.KSJ_ColorCorrectionMatrixGet(IDX, m9) < 0:
+                print("  цветовая матрица: SDK её не отдал, без неё")
+                m = None
+            else:
                 m = [[m9[r_ * 3 + c_] for c_ in range(3)] for r_ in range(3)]
-            rgb = np.array(m, np.float32).reshape(3, 3)
-            # Матрица задана для R, G, B, а порции - B, G, R: разворачиваем
-            # и строки, и столбцы.
-            self.ccm = np.ascontiguousarray(rgb[::-1, ::-1])
+        rgb = self._set_color(cfg.get("white_balance", DEFAULT_WHITE_BALANCE), m)
+        if self.white_balance != DEFAULT_WHITE_BALANCE:
+            print("  баланс белого (R G B): "
+                  + " ".join(f"{v:g}" for v in self.white_balance))
+        if rgb is not None:
             print("  цветовая матрица включена (R G B):\n"
                   + "\n".join("    " + " ".join(f"{v:7.3f}" for v in row)
                                for row in rgb))
+        return rgb
 
     def _load_flat(self):
         """Коэффициенты выравнивания, если оно включено и файл есть."""
@@ -1998,29 +2202,44 @@ class LineCamera:
 
     def start(self):
         self.open()
-        if LOG_CAMERA_CENTER_DIP:
-            valve_config.load_valves(only_if_unloaded=True)
-        self._load_flat()
-        self._running = True
+        try:
+            if LOG_CAMERA_CENTER_DIP:
+                valve_config.load_valves(only_if_unloaded=True)
+            self._load_flat()
+            self.frames = queue.Queue(maxsize=QUEUE_SIZE)
+            frames = queue.Queue(maxsize=QUEUE_SIZE)
+            self._calibration_frames = frames
+            self.calibration_discarded = 0
+            self._detector_ready.clear()
+            self._running = True
 
-        t = threading.Thread(target=self._grabber, daemon=True,
-                             name="захват")
-        t.start()
-        self._threads.append(t)
+            t = threading.Thread(target=self._grabber, daemon=True, name="захват")
+            t.start()
+            self._threads.append(t)
 
-        background = self._collect_background()
+            background = self._collect_background(frames)
+            if not self._running:
+                raise CameraError(self.capture_error or "захват остановлен при сборе фона")
 
-        if CUT_ASYNC and STREAM_TRACKING:
-            for i in range(CUT_WORKERS):
-                t = threading.Thread(target=self._cut_worker, daemon=True,
-                                     name=f"вырезание-{i+1}")
-                t.start()
-                self._threads.append(t)
+            if CUT_ASYNC and STREAM_TRACKING:
+                for i in range(CUT_WORKERS):
+                    t = threading.Thread(target=self._cut_worker, daemon=True,
+                                         name=f"вырезание-{i+1}")
+                    t.start()
+                    self._threads.append(t)
 
-        t = threading.Thread(target=self._detector, args=(background,),
-                             daemon=True, name="детекция")
-        t.start()
-        self._threads.append(t)
+            t = threading.Thread(target=self._detector, args=(background,),
+                                 daemon=True, name="детекция")
+            t.start()
+            self._threads.append(t)
+            while not self._detector_ready.wait(timeout=0.1):
+                if not self._running or not t.is_alive():
+                    raise CameraError(self.capture_error or "детектор не запустился")
+            if not self._running:
+                raise CameraError(self.capture_error or "захват остановлен при запуске")
+        except (Exception, KeyboardInterrupt):
+            self.close()
+            raise
         print("  камера готова, можно подавать предметы")
         names = {
             "захват",
@@ -2038,13 +2257,22 @@ class LineCamera:
         """Ждём следующий объект: снятое раньше не считается."""
         with self._lock:
             self._wanted_after = self._latest_id
+            if self._batch_settings is not None:
+                self._new_batch()
+
+    def _new_batch(self):
+        first = self.detector.total if self.detector is not None else 0
+        self._batch = GrainBatch(self._batch_settings, first)
 
     def take(self):
         """Кадр с объектом (FRAME_HEIGHT, 2048, 3) в BGR или None."""
         with self._lock:
+            if self._batch_settings is not None and self._batch is None:
+                self._new_batch()
             if self._latest_id <= self._wanted_after:
                 return None
             self._wanted_after = self._latest_id
+            self._batch = None
             return self._latest
 
     def live_graph(self):
@@ -2061,6 +2289,9 @@ class LineCamera:
         # край полосы. Соседей убрано - сколько раз предмет, торчавший за
         # край кадра, был заменён пустым фоном вместо того, чтобы резаться.
         extra = ""
+        batch = self._batch
+        if batch is not None and not batch.done:
+            extra += f", накопление: {batch.progress()}"
         if d and d.rejected:
             extra += f", отсеяно {d.rejected}"
         if d and d.replaced:
@@ -2069,6 +2300,10 @@ class LineCamera:
             extra += f", фон пересобран {d.rebuilds} раз"
         if self.recoveries:
             extra += f", восстановлений после ошибки {self.recoveries}"
+        if self.capture_late:
+            extra += f", длинных интервалов захвата {self.capture_late}"
+        if self.capture_error:
+            extra += f", захват остановлен: {self.capture_error}"
         if self.lag_n:
             extra += (f", порций из буфера драйвера {self.lag_late} из "
                       f"{self.lag_n}, опоздание отметки времени сред "
@@ -2141,12 +2376,13 @@ def begin():
 
 def ready() -> bool:
     """Камера поднялась и снимает."""
-    return _camera is not None
+    return _camera is not None and _camera._running
 
 
 def failed() -> bool:
-    """Камера не поднялась и больше не поднимется."""
-    return _start_error is not None
+    """Камера не запустилась или остановила захват после сбоя."""
+    return (_start_error is not None
+            or (_camera is not None and _camera.capture_error is not None))
 
 
 def arm():
@@ -2201,6 +2437,8 @@ def reset_sorting_profile():
     if cam is None:
         return
     cam.reset_pipeline_metrics()
+    if not PIPELINE_TIMING:
+        return
     cam.snapshot_max_ns = 0
     cam.cut_wait_max_ms = 0.0
     cam.cut_pending_max = 0
@@ -2229,6 +2467,8 @@ def sorting_metrics():
         cut_samples = {key: tuple(values) for key, values in cam.cut_profile_samples.items()}
     result = dict(grabbed=cam.grabbed, dropped=cam.dropped,
                   gaps=d.gaps if d else 0, recoveries=cam.recoveries,
+                  capture_late=cam.capture_late, capture_error=cam.capture_error,
+                  capture_rate=cam.capture_rate, exposure_ms=cam.exposure_ms,
                   sort_errors=cam.sort_errors,
                   chunk_rows=cam.chunk_rows, width=cam.width,
                   queue=cam.frames.qsize(),
@@ -2258,8 +2498,8 @@ def sorting_metrics():
                   snapshot_sum_ns=cam.snapshot_sum_ns,
                   snapshot_max_ns=cam.snapshot_max_ns,
                   pipeline_timing=PIPELINE_TIMING)
+    result.update(cam.pipeline_metrics)
     if PIPELINE_TIMING:
-        result.update(cam.pipeline_metrics)
         result['pipeline_pending_max'] = cam.pipeline_pending_max
     if d is not None and hasattr(d, "stream_pieces"):
         result.update(stream_finished=d.stream_finished,

@@ -735,7 +735,7 @@ def black_photos():
         folder.mkdir(parents=True)
         print(f"Снимки: {folder} | исходный уровень чёрного по сегментам: {original}", flush=True)
         try:
-            for level in (*range(0, 256, 32), 255):
+              for level in (*range(0, 128, 8), 255):
                 for segment in range(segments.value):
                     rc = ksj.KSJ_AWAIBA_SetBlackLevel(IDX, segment, level)
                     if rc != 0:

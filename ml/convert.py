@@ -9,7 +9,7 @@ from rknn.api import RKNN
 
 from data_paths import dataset_dir
 
-CONFIG_PATH = 'models.yaml'
+CONFIG_PATH = 'models_grain_usb.yaml'
 DATASET_TXT = 'dataset.txt'
 CALIB_DIR = 'calib'
 

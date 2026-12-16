@@ -623,7 +623,11 @@ def _camera_summary(before, after):
         return after.get(key, 0) - before.get(key, 0)
     text = (f"  Камера: порций={delta('grabbed')} потери={delta('dropped')} "
             f"разрывы={delta('gaps')} восстановлений={delta('recoveries')} "
+            f"интервалы >1,5 периода={delta('capture_late')} "
             f"ошибки вырезки={delta('sort_errors')} очередь={after['queue']}")
+    if after.get('capture_error'):
+        text += f" | сбой захвата: {after['capture_error']}"
+    text += "\n" + _capture_summary(before, after)
     if after.get('cut_async'):
         ncut = delta('cut_wait_n')
         wms = delta('cut_wait_sum_ms')
@@ -667,6 +671,21 @@ def _camera_summary(before, after):
     return prefix + text
 
 
+def _stage_times(before, after, stage):
+    count = after.get(stage+'_n', 0) - before.get(stage+'_n', 0)
+    ns = after.get(stage+'_sum_ns', 0) - before.get(stage+'_sum_ns', 0)
+    mean = ns / count / 1e6 if count > 0 else 0.0
+    return f'{mean:.2f}/{after.get(stage+"_max_ns", 0) / 1e6:.2f}'
+
+
+def _capture_summary(before, after):
+    stages = (("SDK", "cam_sdk"), ("ДоВызова", "cam_host"),
+              ("Коррекция", "cam_correct"), ("Интервал", "cam_interval"))
+    times = " ".join(f"{label}={_stage_times(before, after, stage)}" for label, stage in stages)
+    late = after.get('capture_late', 0) - before.get('capture_late', 0)
+    return f"  ЗАХВАТ мс сред/макс с начала сессии: {times}, длинных={late}"
+
+
 def _pipeline_summary(before, after):
     """Compact stage costs. Maxima are since session start, averages are deltas.
 
@@ -677,14 +696,8 @@ def _pipeline_summary(before, after):
     if not after or not after.get('pipeline_timing'):
         return ''
     before = before or {}
-    def mean(stage):
-        count = after.get(stage+'_n', 0) - before.get(stage+'_n', 0)
-        ns = after.get(stage+'_sum_ns', 0) - before.get(stage+'_sum_ns', 0)
-        return ns / count / 1e6 if count > 0 else 0.0
-    def maxval(stage):
-        return after.get(stage+'_max_ns', 0) / 1e6
     def fmt(stage):
-        return f'{mean(stage):.2f}/{maxval(stage):.2f}'
+        return _stage_times(before, after, stage)
     pieces = after.get('stream_pieces', 0) - before.get('stream_pieces', 0)
     if pieces > 0:
         mask = (after.get('stream_mask_ns', 0) - before.get('stream_mask_ns', 0)) / pieces / 1e6
@@ -804,8 +817,7 @@ def _start():
         _stats = _Stats()
         _total = _Stats()
         _started_at = _summary_at = time.monotonic()
-        if PIPELINE_TIMING:
-            line_camera.reset_sorting_profile()
+        line_camera.reset_sorting_profile()
         _camera_base = line_camera.sorting_metrics()
         _pipeline_previous = _camera_base
         _logger_base = logger.dropped_count()
@@ -816,10 +828,12 @@ def _start():
     reject = list(CFG["reject_classes"])
     print(f"=== СОРТИРОВКА: СТАРТ | сессия={session} ===")
     cam = _camera_base or {}
+    rate = cam.get('capture_rate', line_camera.FIXED_RATE) * line_camera.SENSOR_ROWS
+    exposure = cam.get('exposure_ms', line_camera.EXPOSURE_MS)
+    source = "по SDK" if cam else "задано"
     print(f"  Камера: {cam.get('width', '?')}x{cam.get('chunk_rows', '?')} | "
           f"LINES={line_camera.LINES} PROC_ROWS={line_camera.PROC_ROWS} | "
-          f"задано {line_camera.ROWS_PER_SEC:g} строк/с | "
-          f"выдержка={line_camera.EXPOSURE_MS:g} мс")
+          f"{source} {rate:g} строк/с | выдержка={exposure * 1000:.2f} мкс")
     print(f"  Вырезание: {f'{line_camera.CUT_WORKERS} worker + очередь' if (line_camera.CUT_ASYNC and line_camera.STREAM_TRACKING) else 'синхронно'} | "
           f"очередь={line_camera.CUT_QUEUE_SIZE} | "
           f"NPU-предупреждение от {NPU_WARN_MS:g} мс | "
@@ -848,7 +862,9 @@ def _start():
         if unknown:
             print(f"сортировка: классов {unknown} нет в модели (есть "
                   f"{_classifier.classes}) - они не отбьются никогда")
-    if not line_camera.ready():
+    if line_camera.failed():
+        print(f"сортировка: камера недоступна ({line_camera.status()})")
+    elif not line_camera.ready():
         print("сортировка: камера ещё не готова, предметы пойдут, как "
               "только она поднимется")
     diag_params = {k:getattr(line_camera,k) for k in
@@ -1304,6 +1320,7 @@ def _summary_worker():
             with _lock:
                 if _active and session == _session:
                     if now_pipeline is not None and _pipeline_previous is not None:
+                        line += "\n" + _capture_summary(_pipeline_previous, now_pipeline)
                         line += "\n" + _pipeline_summary(_pipeline_previous, now_pipeline)
                         _pipeline_previous = now_pipeline
                     print(line)

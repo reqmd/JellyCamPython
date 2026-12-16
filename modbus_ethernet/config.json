@@ -25,7 +25,8 @@
     "valve_file": "valves.json"
   },
   "sorting": {
-    "reject_classes": ["0"],
+    "model_config": "../models_grain_usb.yaml",
+    "reject_classes": ["1"],
     "mirror_x": true,
     "save_dir": "",
     "npu_warmup_calls": 0,
@@ -40,7 +41,7 @@
     "centroid_late_ms": 1.0
   },
   "camera": {
-    "flat_field": true,
+    "flat_field": false,
     "flat_mode": "peak",
     "flat_target": 156,
     "flat_per_channel": true,
@@ -51,12 +52,22 @@
     ],
     "median": 3,
     "dark_subtract": false,
-    "ccm": null,
+    "white_balance": [1.75, 1.00, 1.00],
+    "ccm": [
+      [ 1.430579, -1.315054,  1.064933 ],
+      [-0.377640,  1.913431,  0.139529 ],
+      [-0.043440, -1.474614,  3.365959 ]
+    ],
     "gain": 225,
     "gain_cycle_on_open": true,
-    "black_level": 32,
+    "black_level": 142,
     "sensitivity": 0,
-    "capture_backend": "cpp"
+    "capture_backend": "cpp",
+    "capture_batch": {
+      "enabled": true,
+      "expected_grains": 50,
+      "min_fill_percent": 70
+    }
   },
   "logging": {
     "log_registers": false,

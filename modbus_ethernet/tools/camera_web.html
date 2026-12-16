@@ -1,0 +1,468 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Настройка цвета Jelly4</title>
+<style>
+  :root { color-scheme: light; --paper:#f5f7fa; --white:#fff; --ink:#152433; --muted:#526274;
+    --line:#d9e2eb; --blue:#1759b5; --soft:#e9f2ff; --amber:#8b4a0a; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:15px/1.45 system-ui,sans-serif; background:var(--paper); color:var(--ink); }
+  main { max-width:1410px; margin:auto; padding:26px clamp(14px,3vw,38px) 48px; }
+  h1 { font-size:clamp(28px,4vw,38px); letter-spacing:-.055em; margin:0 0 4px; }
+  h2 { font-size:20px; letter-spacing:-.03em; margin:0 0 12px; }
+  p { margin:0 0 12px; }
+  header { margin-bottom:18px; }
+  .meta, .hint { color:var(--muted); font-size:13px; }
+  .layout { display:grid; grid-template-columns:minmax(0,1fr) 310px; gap:16px; align-items:start; }
+  .panel { border:1px solid var(--line); border-radius:12px; padding:16px; background:var(--white); }
+  .section { margin-top:16px; }
+  .row, .legend { display:flex; flex-wrap:wrap; align-items:center; gap:8px 12px; }
+  .between { justify-content:space-between; }
+  #status { min-height:1.6em; margin:8px 0 0; font-size:13px; }
+  #status.error, .warn { color:var(--amber); }
+  canvas { display:block; width:100%; height:92px; background:#e6edf5; border-radius:6px; cursor:crosshair; }
+  .strip-label { display:flex; justify-content:space-between; color:var(--muted); font-size:12px; margin:4px 0; }
+  .legend { margin:10px 0; color:var(--muted); font-size:12px; }
+  label { display:grid; gap:4px; font-size:13px; }
+  input, select, button { font:inherit; }
+  input, select { border:1px solid #c4cfdb; border-radius:6px; padding:6px 7px; background:#fff; color:var(--ink); }
+  input:focus, button:focus-visible, select:focus { outline:2px solid var(--blue); outline-offset:1px; }
+  button { cursor:pointer; border:1px solid var(--line); background:#fff; color:var(--ink);
+    padding:7px 11px; border-radius:7px; }
+  button:hover { border-color:#7c9cbe; }
+  button:disabled { opacity:.55; cursor:default; }
+  button.primary { background:var(--blue); color:#fff; border-color:var(--blue); font-weight:600; }
+  button[aria-pressed=true] { background:var(--soft); color:#124881; border-color:#8eb5eb; }
+  .hardware, .wb { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:7px; }
+  .hardware label { grid-row:span 2; grid-template-rows:subgrid; }
+  .matrix { display:grid; grid-template-columns:25px repeat(3,minmax(0,1fr)); gap:5px; align-items:center; text-align:center; }
+  .hardware input, .wb input, .matrix input { width:100%; }
+  fieldset { min-width:0; border:0; padding:0; margin:0; }
+  fieldset h3 { margin:16px 0 6px; font-size:13px; }
+  .mark-fields { display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); gap:7px; }
+  .mark-fields input { width:100%; }
+  .table-wrap { overflow-x:auto; }
+  table { width:100%; table-layout:fixed; border-collapse:separate; border-spacing:5px; min-width:550px; }
+  th { text-align:center; padding:2px 0; font-size:13px; color:var(--muted); }
+  th:first-child { width:38px; }
+  td { padding:7px; vertical-align:top; border:1px solid var(--line); border-radius:7px; }
+  tr.current td { border-color:#8eb5eb; background:#f4f8ff; }
+  .swatches { display:grid; grid-template-columns:1fr 1fr; height:26px; overflow:hidden; margin:5px 0; border-radius:4px; border:1px solid var(--line); }
+  .missing { background:repeating-linear-gradient(135deg,#e9edf3 0 4px,#f7f9fc 4px 8px); }
+  .cell-id { font-size:12px; font-weight:700; }
+  .cell-name { font-size:12px; color:var(--muted); }
+  .numbers { font:12px/1.6 ui-monospace,monospace; white-space:nowrap; }
+  .clip { color:var(--amber); font-size:11px; }
+  #reference-link { font-size:12px; color:var(--blue); }
+  @media (max-width:940px) { .layout { grid-template-columns:minmax(0,1fr); }
+    .controls { grid-row:1; } }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Настройка цвета Jelly4</h1>
+    <div class="meta" id="camera-info">Подключение к камере…</div>
+    <p id="status" role="status" aria-live="polite"></p>
+  </header>
+
+  <div class="layout">
+    <div>
+      <section class="panel" aria-labelledby="preview-title">
+        <div class="row between">
+          <h2 id="preview-title">Линия камеры</h2>
+          <button type="button" id="pause" aria-pressed="false">Пауза</button>
+        </div>
+        <div class="strip-label"><span>Выход SDK</span><span>Колонки сенсора x</span></div>
+        <canvas id="raw" width="2048" height="92" aria-label="Полоса с выхода SDK, выбор центров плашек"></canvas>
+        <div class="strip-label"><span>После WB и CCM</span><span id="sample-count"></span></div>
+        <canvas id="corrected" width="2048" height="92" aria-label="Полоса после коррекции, выбор центров плашек"></canvas>
+        <p class="legend" id="pixel" aria-hidden="true">Наведи указатель на полосу, чтобы увидеть RGB.</p>
+        <p class="legend">Положи мишень серой шкалой слева и белой плашкой сверху. Совмести линию камеры с серединой ряда, затем отметь четыре центра слева направо.</p>
+        <div class="mark-fields" id="marks">
+          <label>E · x<input type="number" id="center-e" min="0" step="1"></label>
+          <label>F · x<input type="number" id="center-f" min="0" step="1"></label>
+          <label>G · x<input type="number" id="center-g" min="0" step="1"></label>
+          <label>H · x<input type="number" id="center-h" min="0" step="1"></label>
+          <label>Полуширина, px<input type="number" id="radius" min="1" max="128" value="12" step="1"></label>
+        </div>
+        <div class="row" style="margin-top:12px">
+          <label>Ряд мишени<select id="patch-row">
+            <option value="0">1 · белый</option><option value="1">2 · серый 20%</option>
+            <option value="2">3 · серый 40%</option><option value="3">4 · серый 60%</option>
+            <option value="4">5 · серый 80%</option><option value="5">6 · чёрный</option>
+          </select></label>
+          <button type="button" class="primary" id="measure" disabled>Измерить 4 плашки</button>
+          <span class="hint" id="next-center"></span>
+        </div>
+      </section>
+
+      <section class="panel section" aria-labelledby="chart-title">
+        <div class="row between">
+          <h2 id="chart-title">Spyder Checkr 24</h2>
+          <a id="reference-link" target="_blank" rel="noopener">Эталон Datacolor ↗</a>
+        </div>
+        <div class="row between">
+          <p class="hint">Образец слева — эталон sRGB, справа — измерение. ΔRGB = измерение − эталон.</p>
+          <button type="button" id="download" disabled>Скачать замеры</button>
+        </div>
+        <div class="table-wrap"><table>
+          <thead><tr><th scope="col">Ряд</th><th scope="col">E</th><th scope="col">F</th><th scope="col">G</th><th scope="col">H</th></tr></thead>
+          <tbody id="chart"></tbody>
+        </table></div>
+      </section>
+    </div>
+
+    <aside class="panel controls">
+      <h2>Настройки камеры</h2>
+      <form id="settings">
+        <fieldset id="settings-fields" disabled>
+          <div class="hardware">
+            <label>Усиление<input type="number" name="gain" min="0" max="255" step="1"></label>
+            <label>Чёрный<input type="number" name="black_level" min="0" max="255" step="1"></label>
+            <label title="Чувствительность">Режим 8 бит<select name="sensitivity" aria-label="Чувствительность"><option value="">—</option>
+              <option>0</option><option>1</option><option>2</option><option>3</option><option>4</option>
+            </select></label>
+          </div>
+          <p id="readback" class="hint" style="margin-top:8px"></p>
+          <h3>Баланс белого · множители RGB</h3>
+          <div class="wb" id="wb"></div>
+          <h3>Цветовая матрица · выход × вход</h3>
+          <div class="matrix" id="ccm"></div>
+          <p class="hint" style="margin-top:8px">WB и CCM применяются программно. Для этих замеров flat-field и вычитание тёмного кадра выключены.</p>
+          <div class="row">
+            <button type="submit" class="primary" id="apply">Применить</button>
+            <button type="button" id="export">Скачать настройки</button>
+          </div>
+        </fieldset>
+      </form>
+    </aside>
+  </div>
+</main>
+<script>
+"use strict";
+
+const $ = id => document.getElementById(id);
+const channels = ["R", "G", "B"];
+const columns = ["E", "F", "G", "H"];
+const elements = $("settings").elements;
+const marks = columns.map(col => $("center-" + col.toLowerCase()));
+const captures = new Map();
+let state = null, reference = null, shown = null, next = 0;
+let paused = false, waiting = false, polling = false;
+let previewFailed = false;
+
+function element(tag, text, className) {
+  const node = document.createElement(tag);
+  if (text !== undefined) node.textContent = text;
+  if (className) node.className = className;
+  return node;
+}
+
+function status(text, error = false) {
+  $("status").textContent = text;
+  $("status").classList.toggle("error", error);
+}
+
+function field(name, label, min, max, step) {
+  const control = element("input");
+  Object.assign(control, {type:"number", name, min, max, step, required:true});
+  control.setAttribute("aria-label", label);
+  return control;
+}
+
+for (const [n, channel] of channels.entries()) {
+  const label = element("label", channel);
+  label.append(field("wb" + n, "WB " + channel, .01, 5, "any"));
+  $("wb").append(label);
+}
+$("ccm").append(element("span"));
+for (const channel of channels) $("ccm").append(element("span", channel, "hint"));
+for (const [row, channel] of channels.entries()) {
+  $("ccm").append(element("span", channel, "hint"));
+  for (const [col, input] of channels.entries()) {
+    $("ccm").append(field("m" + row + col, "CCM " + channel + " ← " + input, -5, 5, "any"));
+  }
+}
+
+async function api(path, body) {
+  const options = body === undefined ? {} : {
+    method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body)
+  };
+  const response = await fetch(path, options);
+  const data = await response.json();
+  if (!response.ok) throw new Error(data.error || response.statusText);
+  return data;
+}
+
+function loadState(nextState) {
+  if (state && state.revision !== nextState.revision) {
+    captures.clear();
+    shown = null;
+  }
+  state = nextState;
+  const {values, editable, readback, width, height, exposure_ms, rate} = state;
+  for (const key of ["gain", "black_level", "sensitivity"]) {
+    elements[key].disabled = !editable[key];
+    elements[key].value = values[key] ?? "";
+    if (elements[key].tagName === "INPUT") elements[key].placeholder = editable[key] ? "Различаются" : "—";
+  }
+  channels.forEach((_, i) => {
+    elements["wb"+i].value = values.white_balance[i];
+    channels.forEach((_, j) => elements["m"+i+j].value = values.ccm[i][j]);
+  });
+  for (const mark of marks) mark.max = width - 1;
+  $("settings-fields").disabled = false;
+  const show = list => (list.length ? list.map(v => v ?? "—").join(" / ") : "—");
+  $("readback").textContent =
+    "Чтение SDK: gain " + show(readback.gain_sdk) + " (255 − заданное), чёрный " +
+    show(readback.black_level) + ", чувствительность " + show(readback.sensitivity) +
+    ". Режимы SDK: WB " + (readback.wb_mode ?? "—") + ", CCM " + (readback.ccm_mode ?? "—") + ".";
+  const sdkColor = readback.wb_mode > 0 || readback.ccm_mode > 0;
+  $("readback").classList.toggle("warn", sdkColor);
+  if (sdkColor) $("readback").textContent += " На выходе SDK уже активна коррекция цвета.";
+  $("camera-info").textContent = width + " × " + height + " px на порцию" +
+    (exposure_ms === null ? "" : " · " + (exposure_ms * 1000).toFixed(1) + " мкс") +
+    (rate === null ? "" : " · " + rate + " считываний/с");
+  renderChart();
+  updateControls();
+}
+
+function cssRgb(values) {
+  return "rgb(" + values.map(v => Math.round(v)).join(",") + ")";
+}
+
+function drawStrip(id, colors) {
+  const canvas = $(id);
+  canvas.width = colors.length;
+  const context = canvas.getContext("2d");
+  const line = context.createImageData(colors.length, 1);
+  colors.forEach((color, i) => line.data.set([...color,255],i*4));
+  context.putImageData(line, 0, 0);
+  context.imageSmoothingEnabled = false;
+  context.drawImage(canvas, 0, 0, colors.length, 1, 0, 0, colors.length, canvas.height);
+  const radius = $("radius").valueAsNumber;
+  const scale = colors.length / Math.max(canvas.clientWidth, 1);
+  marks.forEach((mark, i) => {
+    const x = mark.valueAsNumber;
+    if (!Number.isInteger(x) || !Number.isInteger(radius) || radius < 1) return;
+    context.lineWidth = (next === i ? 3 : 2) * scale;
+    context.strokeStyle = "#112134";
+    context.strokeRect(x-radius, 3, 2*radius+1, canvas.height-6);
+    context.lineWidth = scale;
+    context.strokeStyle = "#fff";
+    context.strokeRect(x-radius, 3, 2*radius+1, canvas.height-6);
+    context.save();
+    context.scale(scale,1);
+    context.font = "bold 16px system-ui";
+    context.strokeStyle = "#112134";
+    context.lineWidth = 3;
+    context.strokeText(columns[i], x/scale+3, 22);
+    context.fillStyle = "#fff";
+    context.fillText(columns[i], x/scale+3, 22);
+    context.restore();
+  });
+}
+
+function updateControls() {
+  $("measure").disabled = waiting || !shown || marks.some(mark => mark.value === "");
+  $("next-center").textContent = "Следующая отметка " + columns[next];
+}
+
+function renderStrips() {
+  if (!shown) return;
+  drawStrip("raw",shown.raw);
+  drawStrip("corrected",shown.corrected);
+  $("sample-count").textContent = "Медиана по " + shown.rows + " строкам";
+  updateControls();
+}
+
+function renderChart() {
+  if (!reference) return;
+  const current = Number($("patch-row").value);
+  $("chart").replaceChildren();
+  reference.rows.forEach((row, r) => {
+    const tr = element("tr");
+    tr.classList.toggle("current", r === current);
+    const index = element("th", String(r+1));
+    index.scope = "row";
+    tr.append(index);
+    row.forEach((patch, c) => {
+      const cell = element("td");
+      const data = captures.get(r)?.patches[c];
+      const swatches = element("div", undefined, "swatches");
+      const target = element("span");
+      target.style.background = cssRgb(patch.rgb);
+      const measured = element("span", undefined, data ? "" : "missing");
+      if (data) measured.style.background = cssRgb(data.corrected.rgb);
+      swatches.append(target, measured);
+      cell.append(element("div", patch.id, "cell-id"), element("div", patch.name, "cell-name"), swatches,
+                  element("div", "эт. " + patch.rgb.join(" / "), "numbers"));
+      if (data) {
+        const rgb = data.corrected.rgb;
+        const diff = rgb.map((v,i) => {
+          const delta = Math.round((v-patch.rgb[i])*10)/10;
+          return delta > 0 ? "+"+delta : delta;
+        });
+        cell.append(element("div", "изм. " + rgb.join(" / "), "numbers"),
+                    element("div", "Δ " + diff.join(" / "), "numbers"));
+        if (data.raw.max_pct.some(v => v >= 1) || data.raw.zero_pct.some(v => v >= 1) ||
+            data.corrected.max_pct.some(v => v >= 1) || data.corrected.zero_pct.some(v => v >= 1)) {
+          cell.append(element("div", "Есть значения 0 или 255", "clip"));
+        }
+        cell.title = "SDK RGB " + data.raw.rgb.join(" / ") +
+          " · разброс после коррекции P90−P10 " + data.corrected.spread.join(" / ");
+      }
+      tr.append(cell);
+    });
+    $("chart").append(tr);
+  });
+  $("download").disabled = !captures.size;
+}
+
+function columnAt(canvas, x) {
+  const rect = canvas.getBoundingClientRect();
+  return Math.max(0, Math.min(state.width-1, Math.floor((x-rect.left)*state.width/rect.width)));
+}
+
+for (const id of ["raw", "corrected"]) {
+  const canvas = $(id);
+  canvas.addEventListener("pointermove", event => {
+    if (!shown) return;
+    const x = columnAt(canvas, event.clientX);
+    $("pixel").textContent = "x=" + x + " · RGB SDK " + shown.raw[x].join(" / ") +
+      " · RGB после коррекции " + shown.corrected[x].join(" / ");
+  });
+  canvas.addEventListener("click", event => {
+    if (!shown) return;
+    marks[next].value = columnAt(canvas, event.clientX);
+    next = (next+1)%columns.length;
+    renderStrips();
+  });
+}
+marks.forEach((mark, i) => {
+  mark.addEventListener("focus", () => { next = i; renderStrips(); });
+  mark.addEventListener("input", renderStrips);
+});
+$("radius").addEventListener("input", renderStrips);
+$("patch-row").addEventListener("change", renderChart);
+
+$("pause").addEventListener("click", () => {
+  paused = !paused;
+  $("pause").setAttribute("aria-pressed", paused);
+  $("pause").textContent = paused ? "Продолжить" : "Пауза";
+});
+
+async function poll() {
+  if (paused || waiting || polling || !state) return;
+  polling = true;
+  try {
+    const preview = await api("/api/preview");
+    if (paused || waiting) return;
+    if (preview.revision !== state.revision) loadState(await api("/api/state"));
+    if (preview.revision === state.revision) {
+      shown = preview;
+      renderStrips();
+      if (previewFailed) status("Предпросмотр восстановлен.");
+      previewFailed = false;
+    }
+  } catch (error) {
+    shown = null;
+    updateControls();
+    previewFailed = true;
+    status(error.message, true);
+  } finally {
+    polling = false;
+  }
+}
+
+function changePending(value) {
+  waiting = value;
+  $("apply").disabled = value;
+  $("pause").disabled = value;
+  updateControls();
+}
+
+$("settings").addEventListener("submit", async event => {
+  event.preventDefault();
+  if (waiting) return;
+  const values = {revision: state.revision, white_balance: channels.map((_, i) => elements["wb"+i].valueAsNumber),
+    ccm: channels.map((_,i) => channels.map((_,j) => elements["m"+i+j].valueAsNumber))};
+  for (const key of ["gain","black_level","sensitivity"]) {
+    if (!elements[key].disabled && elements[key].value !== "") values[key] = Number(elements[key].value);
+  }
+  changePending(true);
+  try {
+    loadState(await api("/api/settings", values));
+    status("Настройки применены. Измерения относятся к текущим настройкам.");
+  } catch (error) {
+    try { loadState(await api("/api/state")); } catch (_) { /* исходная ошибка важнее */ }
+    if (shown && shown.revision !== state.revision) shown = null;
+    status(error.message, true);
+  } finally {
+    changePending(false);
+    if (!shown) {
+      paused = false;
+      $("pause").setAttribute("aria-pressed","false");
+      $("pause").textContent = "Пауза";
+    }
+    poll();
+  }
+});
+
+$("measure").addEventListener("click", async () => {
+  if (!shown || waiting) return;
+  const row = Number($("patch-row").value);
+  const positions = marks.map(mark => mark.valueAsNumber);
+  const radius = $("radius").valueAsNumber;
+  if (!positions.every(Number.isInteger) || !Number.isInteger(radius)) {
+    status("Введи четыре координаты и полуширину.", true);
+    return;
+  }
+  changePending(true);
+  try {
+    const result = await api("/api/measure", {id:shown.id, positions, radius});
+    if (result.revision !== state.revision) throw new Error("Настройки изменились. Повтори измерение.");
+    captures.set(row, {...result, positions, radius});
+    renderChart();
+    status("Ряд " + (row+1) + " измерен. Измерено рядов " + captures.size + " из 6.");
+  } catch (error) {
+    status(error.message, true);
+  } finally { changePending(false); }
+});
+
+function downloadJson(name, data) {
+  const url = URL.createObjectURL(new Blob([JSON.stringify(data,null,2)+"\n"],
+    {type:"application/json"}));
+  const anchor = element("a");
+  anchor.href = url;
+  anchor.download = name;
+  anchor.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+$("download").addEventListener("click", () => downloadJson("spyder-checkr-24-measurements.json", {
+  source: reference.source, settings:state.values, sdk:state.readback,
+  rows: [...captures].sort(([a],[b]) => a-b).map(([i,measurement]) =>
+    ({row:i+1, reference:reference.rows[i], ...measurement}))
+}));
+$("export").addEventListener("click", () => {
+  const camera = Object.fromEntries(Object.entries(state.values).filter(([,v]) => v !== null));
+  downloadJson("camera-color-settings.json", {camera});
+});
+
+async function start() {
+  try {
+    [reference, state] = await Promise.all([api("/api/reference"), api("/api/state")]);
+    $("reference-link").href = reference.source;
+    loadState(state);
+    await poll();
+    setInterval(poll, 600);
+  } catch (error) { status(error.message, true); }
+}
+start();
+</script>
+</body>
+</html>
