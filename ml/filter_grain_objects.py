@@ -1,3 +1,4 @@
+# -*- coding: cp1251 -*-
 """Prepare grain crops for training from line-scan photos on a cyan background."""
 
 import argparse
