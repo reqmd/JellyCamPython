@@ -1,0 +1,588 @@
+diff --git a/modbus_ethernet/PHASE.md b/modbus_ethernet/PHASE.md
+new file mode 100644
+index 0000000..f67425f
+--- /dev/null
++++ b/modbus_ethernet/PHASE.md
+@@ -0,0 +1,79 @@
++# Jelly 4. Коррекция по высоте порции
++
++Для установки поверх jelly4-correction.patch из корня проекта выполните
++`git apply --check jelly4-phase.patch`, затем `git apply jelly4-phase.patch`.
++Конфиг и заданное число считываний LINES остаются прежними.
++Запускайте команды ниже из modbus_ethernet. Закройте сервер и стенд до захвата.
++
++## Проверка без камеры
++
++```bash
++python3 -m unittest tools.test_sensor_correction
++python3 -m tools.correction_trial --input runs/empty01/00_sdk.png --lines 4 --max-offset 32 --out runs/phase01
++```
++
++Укажите LINES, заданное при съёмке. Например, для 2048×16 нужно 8.
++Нужен полный PNG с первой строки первой порции в хронологическом порядке.
++Для новых 00_sdk.png скрипт читает высоту из соседнего report.json.
++Явное --lines имеет приоритет. При неизвестной высоте сохраняются старые режимы.
++Кадр должен содержать целое число порций. Изображения после изменения
++размера или сжатия с потерями не годятся для калибровки.
++Сравнение применяет текущие настройки цвета. Ключ --max-offset действует
++только для этого запуска. Используйте каждый раз новую выходную папку.
++
++## Захват на стенде
++
++```bash
++python3 -m tools.correction_trial --seconds 0.3 --max-offset 32 --out runs/phase02
++python3 -m tools.grain_wait --wait 30 --max-offset 32 --out runs/phase03
++```
++
++Первая команда снимает по Enter, вторая ждёт появления объекта.
++Оставьте фон пустым до сообщения ГОТОВО. Подайте зёрна в центр X=576–1471.
++Триггер ищет изменение B или R минимум на 20 уровней на шести соседних
++пикселях двух последовательных строк. Менять порог можно через --threshold.
++Если нет срабатывания, новая папка не создаётся. При срабатывании сохраняются
++целые порции, в том числе минимум 128 строк до порции срабатывания и 1920 после.
++Захват не управляет клапанами. Проверьте 00_sdk.png, phase_sdk.png,
++phase_rows_sdk.png, phase_rows_color.png и report.json. Сравните с grid_rows
++на том же кадре, в центре и внутри зёрен. Проверьте края и фактуру.
++pairs_skipped означает пропуск поправки, все строки кадра сохраняются.
++
++## Подключение
++
++В ./run.sh camera-web выберите «Сетка по порции + строки» и лимит 32.
++Для сервера пример поля в секции camera файла config.json приведён ниже.
++При активном config.yaml правьте его. После смены режима перезапустите
++сервер с пустой зоной обзора для пересъёмки фона в памяти.
++
++```json
++"sensor_correction": {
++    "mode": "phase_rows",
++    "max_offset": 32,
++    "row_channels": "BGR",
++    "windows": [[448, 512], [1488, 1552]],
++    "tolerance": 8
++}
++```
++
++- phase меняет только зелёный канал внутри порций. Высота равна фактической
++  высоте из SDK, обычно 2 × LINES. Каждая порция после разворота начинается
++  с Y=0. На строках 1…H−2 сохраняются G при совпадающей чётности X и Y.
++  Остальные G восстанавливаются по соседям слева и справа в той же строке.
++  На краю сенсора копируется ближний опорный отсчёт. Первую и последнюю
++  строки оставляем как в SDK. При H=2 этот этап ничего не меняет.
++  Для этого режима не используются ни опорные окна, ни grid_gap.
++- phase_rows дополнительно выравнивает пары строк, включая крайние.
++  Оставьте оба опорных окна свободными. При большом разбросе, расхождении
++  окон или превышении лимита пара остаётся с исправленной сеткой без выравнивания.
++  Возможен row_channels со значением G. При неизвестной реакции зерна на
++  поправки сравните оба варианта. Значение max_offset в конфиге имеет приоритет
++  над встроенным значением 32 для новых режимов при обычной работе сервера.
++- phase_rows_rgb добавляет прежнее совмещение по shifts.R и shifts.B.
++  Используйте только с измеренными сдвигами. Режим off отключает все эти этапы.
++
++Алгоритм рассчитан на проверенное чередование Jelly 4, полный кадр от X=0
++и порядок строк после FLIP_PIECES. Изменение формата или порядка потребует
++проверки. Время обработки на целевой плате и качество классификации нужно
++проверить отдельно. Перед использованием с моделью сравните входы модели
++для одинаковых зёрен при обучении и сортировке.
+diff --git a/modbus_ethernet/server/line_camera.py b/modbus_ethernet/server/line_camera.py
+index f71f7c4..ffeee0a 100644
+--- a/modbus_ethernet/server/line_camera.py
++++ b/modbus_ethernet/server/line_camera.py
+@@ -2134,7 +2134,7 @@ class LineCamera:
+     def _load_color(self, cfg):
+         """Загрузить темновую и цветовые поправки из секции camera."""
+         try:
+-            sensor = SensorCorrection(cfg.get("sensor_correction", {}), self.width)
++            sensor = SensorCorrection(cfg.get("sensor_correction", {}), self.width, self.height)
+         except ValueError as exc:
+             raise CameraError(f"camera.sensor_correction: {exc}") from exc
+         self.sensor = None if sensor.mode == "off" else sensor
+diff --git a/modbus_ethernet/server/sensor_correction.py b/modbus_ethernet/server/sensor_correction.py
+index 6fd4e62..325fb52 100644
+--- a/modbus_ethernet/server/sensor_correction.py
++++ b/modbus_ethernet/server/sensor_correction.py
+@@ -5,7 +5,8 @@ import cv2
+ import numpy as np
+ 
+ 
+-MODES = ("off", "grid", "rows", "grid_rows", "rgb", "grid_rgb", "grid_rows_rgb")
++MODES = ("off", "grid", "rows", "grid_rows", "rgb", "grid_rgb", "grid_rows_rgb",
++         "phase", "phase_rows", "phase_rows_rgb")
+ WINDOWS = [[448, 512], [1488, 1552]]
+ 
+ 
+@@ -27,7 +28,7 @@ def check_windows(windows, width):
+ 
+ 
+ class SensorCorrection:
+-    def __init__(self, cfg, width):
++    def __init__(self, cfg, width, piece_height=None):
+         if not isinstance(cfg, dict):
+             raise ValueError("ожидается объект с полем mode")
+         self.mode = cfg.get("mode", "off")
+@@ -35,6 +36,10 @@ class SensorCorrection:
+             raise ValueError(f"mode: выберите один из {MODES}")
+         self.width = width
+         self.grid = "grid" in self.mode
++        self.phase = self.mode.startswith("phase")
++        self.piece_height = piece_height
++        if self.phase and (type(piece_height) is not int or piece_height < 2 or piece_height % 2):
++            raise ValueError("Для phase нужна чётная высота порции SDK от 2 строк")
+         self.rows = "rows" in self.mode
+         self.shifts = {}
+         self.delay = 0
+@@ -47,8 +52,9 @@ class SensorCorrection:
+             raise ValueError("нужна чётная ширина сенсора")
+         if self.grid or self.rows:
+             self.windows = check_windows(cfg.get("windows", WINDOWS), width)
+-            self.gap = number(cfg.get("grid_gap", -24), -255, -6, "grid_gap")
+-            self.limit = number(cfg.get("max_offset", 24), 0, 64, "max_offset")
++            if self.grid:
++                self.gap = number(cfg.get("grid_gap", -24), -255, -6, "grid_gap")
++            self.limit = number(cfg.get("max_offset", 32 if self.phase else 24), 0, 64, "max_offset")
+             self.tolerance = number(cfg.get("tolerance", 8), 0, 32, "tolerance")
+             self.row_channels = cfg.get("row_channels", "BGR")
+             if self.row_channels not in ("BGR", "G"):
+@@ -90,6 +96,24 @@ class SensorCorrection:
+         cv2.insertChannel(g, result, 1)
+         return result
+ 
++    def _correct_phase(self, src):
++        # Each capture starts at Y=0 after chronological reversal. The SDK
++        # already duplicates samples at both ends. Never interpolate in time.
++        h = self.piece_height
++        if len(src) % h:
++            raise ValueError(f"phase: нужно целое число порций SDK по {h} строк")
++        if h == 2:
++            return src
++        out = src.copy()
++        g = out.reshape(-1, h, self.width, 3)[..., 1]
++        for y in (0, 1):
++            rows = g[:, 2-y:h-1:2]
++            samples = rows[..., y::2].astype(np.uint16)
++            rows[..., 1+y:-1:2] = (samples[..., :-1] + samples[..., 1:] + 1) >> 1
++            rows[..., -1 if y == 0 else 0] = samples[..., -1 if y == 0 else 0]
++        self.fixed += len(src) // h * (h - 2)
++        return out
++
+     def _correct_pairs(self, src):
+         # One constant offset per row and channel, with opposite signs in
+         # a pair. Only use empty, consistent strips. Never average object pixels.
+@@ -130,7 +154,9 @@ class SensorCorrection:
+         n = len(piece)
+         if not n or n % 2 or piece.shape != (n, self.width, 3) or piece.dtype != np.uint8:
+             raise ValueError("ожидались пары строк BGR8 на всю ширину сенсора")
+-        if self.grid:
++        if self.phase:
++            piece = self._correct_phase(piece)
++        elif self.grid:
+             piece = self._correct_grid(piece)
+         if self.rows:
+             piece = self._correct_pairs(piece)
+diff --git a/modbus_ethernet/tools/camera_web.html b/modbus_ethernet/tools/camera_web.html
+index 93bd8f9..1f7e034 100644
+--- a/modbus_ethernet/tools/camera_web.html
++++ b/modbus_ethernet/tools/camera_web.html
+@@ -133,10 +133,15 @@
+             <option value="grid">Сетка G</option>
+             <option value="rows">Только строки</option>
+             <option value="grid_rows">Сетка + строки</option>
++            <option value="phase">Сетка G по высоте порции</option>
++            <option value="phase_rows">Сетка по порции + строки</option>
++            <option value="phase_rows_rgb">Сетка по порции + строки + RGB</option>
+             <option value="rgb">Только совмещение RGB</option>
+             <option value="grid_rgb">Сетка + RGB</option>
+             <option value="grid_rows_rgb">Сетка + строки + RGB</option>
+           </select></label>
++          <label>Максимальная поправка на строку<input type="number" name="max_offset" min="0" max="64" step="any" required></label>
++          <p class="hint">Для пробы с пустым синим фоном поставь 32. Высота порции берётся из SDK.</p>
+           <label>Каналы для выравнивания строк<select name="row_channels">
+             <option value="BGR">Все по отдельности</option>
+             <option value="G">Только G</option>
+@@ -236,6 +241,8 @@ function loadState(nextState) {
+     elements["wb"+i].value = values.white_balance[i];
+     channels.forEach((_, j) => elements["m"+i+j].value = values.ccm[i][j]);
+   });
++  elements.max_offset.value = values.sensor_correction.max_offset ??
++    (values.sensor_correction.mode.startsWith("phase") ? 32 : 24);
+   elements.row_channels.value = values.sensor_correction.row_channels ?? "BGR";
+   elements.sensor_mode.value = values.sensor_correction.mode;
+   for (const ch of ["R","B"]) {
+@@ -430,7 +437,8 @@ $("settings").addEventListener("submit", async event => {
+     }
+     shifts[ch] = pair.every(Number.isFinite) ? pair : null;
+   }
+-  values.sensor_correction = {...state.values.sensor_correction, mode, shifts, row_channels: elements.row_channels.value};
++  values.sensor_correction = {...state.values.sensor_correction, mode, shifts,
++    max_offset: elements.max_offset.valueAsNumber, row_channels: elements.row_channels.value};
+   for (const key of ["gain","black_level","sensitivity"]) {
+     if (!elements[key].disabled && elements[key].value !== "") values[key] = Number(elements[key].value);
+   }
+diff --git a/modbus_ethernet/tools/camera_web.py b/modbus_ethernet/tools/camera_web.py
+index 7d34498..be88526 100644
+--- a/modbus_ethernet/tools/camera_web.py
++++ b/modbus_ethernet/tools/camera_web.py
+@@ -112,7 +112,7 @@ class CameraBench:
+         sensor = None
+         if "sensor_correction" in incoming:
+             cfg = incoming["sensor_correction"]
+-            sensor = lc.SensorCorrection(cfg, self.width)
++            sensor = lc.SensorCorrection(cfg, self.width, self.camera.height)
+             software["sensor_correction"] = cfg
+         if "white_balance" in incoming:
+             software["white_balance"] = _vector(incoming["white_balance"], 3, 0.01, 5, "WB")
+diff --git a/modbus_ethernet/tools/correction_trial.py b/modbus_ethernet/tools/correction_trial.py
+index 5a71230..bbb5c92 100644
+--- a/modbus_ethernet/tools/correction_trial.py
++++ b/modbus_ethernet/tools/correction_trial.py
+@@ -121,19 +121,43 @@ def measure_gap(empty, windows):
+     return round(float(np.median(estimates)), 2)
+ 
+ 
+-def compare(cam, frame, folder, band, empty=None, shifts_from=None):
++def replay_height(path, lines, rows):
++    """Do not silently use today's LINES for a recording from another session."""
++    if lines is not None:
++        height = 2 * lines
++    else:
++        report = path.with_name("report.json")
++        height = None
++        if path.name == "00_sdk.png" and report.is_file():
++            data = json.loads(report.read_text(encoding="utf-8"))
++            if data.get("rows") == rows:
++                height = data.get("piece_height")
++        if height is None:
++            return None
++    if type(height) is not int or height < 2 or height % 2 or rows % height:
++        raise ValueError("Нужны целые порции от начала записи. Проверьте --lines")
++    return height
++
++
++def compare(cam, frame, folder, band, empty=None, shifts_from=None, *, phase=True, max_offset=None):
+     cfg = lc._flat_settings()
+     settings = dict(cfg.get("sensor_correction", {}))
++    if max_offset is not None:
++        settings["max_offset"] = max_offset
+     windows = check_windows(settings.get("windows", WINDOWS), cam.width)
+-    if empty:
++    if empty and (not phase or cam.height > 2):
+         settings["grid_gap"] = measure_gap(cv2.imread(str(empty)), windows)
+         print("grid_gap только для этой пробы", settings["grid_gap"])
+     report = dict(camera=cfg, grid_gap=settings.get("grid_gap", -24), exposure_ms=getattr(cam, "exposure_ms", None),
+                   rate=getattr(cam, "capture_rate", None), windows=windows,
+-                  rows=len(frame), width=cam.width, modes={})
++                  rows=len(frame), width=cam.width, modes={},
++                  piece_height=cam.height if phase else None,
++                  lines=cam.height//2 if phase else None)
+     save(folder, "00_sdk", frame)
+     # Keep the same WB, CCM, dark/flat settings for every variant.
+     modes = ["off", "grid", "rows", "grid_rows"]
++    if phase:
++        modes.extend(["phase", "phase_rows"])
+     if band:
+         l, r = band
+         if not 0 <= l < r <= cam.width or r-l < 64 or len(frame) < 16:
+@@ -146,8 +170,15 @@ def compare(cam, frame, folder, band, empty=None, shifts_from=None):
+         span = min(768, len(frame))
+         start = int(np.argmax(np.convolve(score, np.ones(span), mode="valid"))) // 2 * 2
+         report["target_rows"] = [start, start+span]
+-        neutral = SensorCorrection(dict(settings, mode="grid_rows"), cam.width).apply(
+-            frame[start:start+span])
++        if phase:
++            lo = start // cam.height * cam.height
++            hi = ((start + span + cam.height - 1) // cam.height) * cam.height
++            sensor = SensorCorrection(dict(settings, mode="phase_rows"), cam.width, cam.height)
++            neutral = sensor.apply(frame[lo:hi])[start-lo:start-lo+span]
++        else:
++            neutral = SensorCorrection(dict(settings, mode="grid_rows"), cam.width).apply(
++                frame[start:start+span])
++        report["target_mode"] = "phase_rows" if phase else "grid_rows"
+         shifts, details = shifts_from_target(neutral, l, r)
+         print(*details, sep="\n")
+         report.update(band=band, fit=details)
+@@ -161,10 +192,12 @@ def compare(cam, frame, folder, band, empty=None, shifts_from=None):
+     report["shifts"] = settings.get("shifts")
+     if all((settings.get("shifts") or {}).get(k) is not None for k in ("R", "B")):
+         modes.extend(["rgb", "grid_rgb", "grid_rows_rgb"])
++        if phase:
++            modes.append("phase_rows_rgb")
+     else:
+         print("Совмещение RGB пропущено. Нужны две надёжные оценки по мишени.")
+     for name in modes:
+-        sensor = SensorCorrection(dict(settings, mode=name), cam.width)
++        sensor = SensorCorrection(dict(settings, mode=name), cam.width, cam.height)
+         corrected = sensor.apply(frame)
+         if name != "off":
+             save(folder, name + "_sdk", corrected)
+@@ -174,10 +207,12 @@ def compare(cam, frame, folder, band, empty=None, shifts_from=None):
+         stats = dict(sdk=metrics(corrected, windows), color=metrics(color, windows),
+                      grid_rows_fixed=sensor.fixed, pairs_adjusted=sensor.adjusted,
+                      pairs_skipped=sensor.rejected)
++        if sensor.rows:
++            stats.update(max_offset=sensor.limit, row_channels=sensor.row_channels)
+         report["modes"][name] = stats
+         print(name, stats)
+         if sensor.rows and sensor.rejected > .05 * len(frame):
+-            print("Внимание! Пропущено более 10% пар. Проверьте свободные окна и grid_gap.")
++            print("Внимание! Пропущено более 10% пар. Проверьте свободные окна и max_offset.")
+     (folder / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2),
+                                         encoding="utf-8")
+ 
+@@ -185,7 +220,9 @@ def compare(cam, frame, folder, band, empty=None, shifts_from=None):
+ def main():
+     p = argparse.ArgumentParser(description=__doc__)
+     p.add_argument("--input", type=Path, help="полноразмерный BGR-кадр SDK до поправок")
++    p.add_argument("--lines", type=int, help="для --input укажите LINES при записи (половина высоты порции)")
+     p.add_argument("--empty", type=Path, help="измерить grid_gap по пустому кадру SDK только для этой пробы")
++    p.add_argument("--max-offset", type=int, metavar="N", help="поправка 0–64 для этого сравнения, без записи в конфиг")
+     p.add_argument("--seconds", type=float, default=1., help="длительность 0.1–3 с")
+     alignment = p.add_mutually_exclusive_group()
+     alignment.add_argument("--shifts-from", type=Path, help="прочитать только сдвиги из report.json мишени")
+@@ -195,6 +232,11 @@ def main():
+     a = p.parse_args()
+     if not .1 <= a.seconds <= 3:
+         p.error("--seconds от 0.1 до 3")
++    if a.max_offset is not None and not 0 <= a.max_offset <= 64:
++        p.error("--max-offset от 0 до 64")
++    if a.lines is not None and not a.input:
++        p.error("--lines применяется только к --input. При съёмке высоту сообщает SDK")
++    phase = True
+     cam = lc.LineCamera()
+     folder = a.out or SNAPSHOT_DIR / datetime.now().strftime("correction_%Y%m%d_%H%M%S_%f")
+     try:
+@@ -207,7 +249,14 @@ def main():
+                 p.error("Нужны пары хронологических строк SDK 2048×3 uint8")
+             if lc._flat_settings().get("ccm") == "sdk":
+                 p.error("Офлайн нужна численная CCM или null")
+-            cam.height, cam.width, cam.channels = lc.LINES*2, lc.SENSOR_WIDTH, 3
++            try:
++                height = replay_height(a.input, a.lines, len(frame))
++            except ValueError as exc:
++                p.error(str(exc))
++            phase = height is not None
++            if not phase:
++                print("Неизвестна высота порции. Для сравнения phase укажите исходное число считываний через --lines.")
++            cam.height, cam.width, cam.channels = height or lc.LINES*2, lc.SENSOR_WIDTH, 3
+         else:
+             cam.open()
+             if cam.channels != 3 or cam.height % 2:
+@@ -223,7 +272,8 @@ def main():
+             cam.close()
+     folder.mkdir(parents=True, exist_ok=False)
+     print(folder.resolve())
+-    compare(cam, frame, folder, a.target, a.empty, a.shifts_from)
++    compare(cam, frame, folder, a.target, a.empty, a.shifts_from,
++            phase=phase, max_offset=a.max_offset)
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/modbus_ethernet/tools/grain_wait.py b/modbus_ethernet/tools/grain_wait.py
+new file mode 100644
+index 0000000..2eb8f01
+--- /dev/null
++++ b/modbus_ethernet/tools/grain_wait.py
+@@ -0,0 +1,95 @@
++"""Разовая запись зерна для tools.correction_trial. Запуск из modbus_ethernet.
++Остановить основной сервер и camera-web. Сохранить пустыми опорные окна.
++Пример: python3 -m tools.grain_wait --out runs/grains02
++"""
++import argparse
++import time
++from collections import deque
++from ctypes import create_string_buffer
++from datetime import datetime
++from pathlib import Path
++
++import cv2
++import numpy as np
++
++from server import line_camera as lc
++from tools.correction_trial import compare
++
++LEFT, STOP = 576, 1472
++
++
++def acquire(cam):
++    shape = cam.height, cam.width, cam.channels
++    buf = create_string_buffer(int(np.prod(shape)))
++    arr = np.frombuffer(buf, np.uint8).reshape(shape)
++    while True:
++        rc = cam.ksj.KSJ_CaptureRgbData(lc.IDX, buf)
++        if rc != 0:
++            raise lc.CameraError(f"Ошибка захвата SDK {rc}. Серия остановлена.")
++        yield (arr[::-1] if lc.FLIP_PIECES else arr).copy()
++
++
++def wait_frame(pieces, height, threshold=20, wait=30):
++    """Порции BGR в хронологическом порядке. Строки сохраняются без коррекции."""
++    for _ in range(lc.SKIP_PIECES):
++        next(pieces)
++    # Независимый фон для каждой фазы порции. Канал G содержит сильную сетку.
++    before = (128 + height - 1) // height
++    after = (1920 + height - 1) // height
++    warmup = [next(pieces) for _ in range(max(8, 3 * before))]
++    history = deque(warmup[-before:], maxlen=before)
++    ref = np.rint(np.mean([p[:, LEFT:STOP, ::2] for p in warmup], axis=0)).astype(np.int16)
++    print(f"ГОТОВО. Подайте зёрна в центр (X {LEFT}–{STOP-1}). Ожидание {wait:g} с.", flush=True)
++    end = time.monotonic() + wait
++    last = np.zeros((1, STOP-LEFT), np.uint8)
++    while time.monotonic() < end:
++        p = next(pieces)
++        d = np.abs(p[:, LEFT:STOP, ::2] - ref)
++        mask = np.maximum(d[:, :, 0], d[:, :, 1]) >= threshold
++        both = np.vstack((last, mask[:-1])) & mask
++        # На двух последовательных строках изменилось хотя бы 6 соседних пикселей.
++        hits = cv2.boxFilter(both, -1, (6, 1), normalize=False, borderType=cv2.BORDER_CONSTANT)
++        if hits.max() == 6:
++            result = [*history, p]
++            for _ in range(after):
++                result.append(next(pieces))
++            return np.concatenate(result)
++        last = mask[-1:].astype(np.uint8)
++        history.append(p)
++    return None
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--out", type=Path, help="Новая папка результатов")
++    parser.add_argument("--wait", type=float, default=30, help="Ожидать до 30 секунд по умолчанию")
++    parser.add_argument("--threshold", type=int, default=20, help="Порог изменения B или R")
++    parser.add_argument("--max-offset", type=int, default=32, help="Лимит поправки для сравнения 0–64")
++    args = parser.parse_args()
++    if not 0 <= args.max_offset <= 64:
++        parser.error("--max-offset от 0 до 64")
++    if not 1 <= args.wait <= 600 or not 1 <= args.threshold <= 255:
++        parser.error("Допустимы --wait 1…600 и --threshold 1…255")
++    folder = args.out or Path("runs") / datetime.now().strftime("grains_%Y%m%d_%H%M%S_%f")
++    if folder.exists():
++        parser.error(f"Уже существует {folder}. Выберите новую папку.")
++    print("Лимит max_offset для phase_rows", args.max_offset)
++    print("Оставьте пустой фон до сообщения ГОТОВО.", flush=True)
++    cam = lc.LineCamera()
++    cam.open()
++    try:
++        if cam.width != 2048 or cam.height < 2 or cam.height % 2 or cam.channels != 3:
++            parser.error("Ожидалась порция BGR24 шириной 2048 с чётной высотой")
++        cam._load_flat()
++        frame = wait_frame(acquire(cam), cam.height, args.threshold, args.wait)
++    finally:
++        cam.close()
++    if frame is None:
++        raise SystemExit("Нет срабатывания. Файлы не созданы. Проверьте зону подачи и порог.")
++    folder.mkdir(parents=True, exist_ok=False)
++    print("Сохранение", len(frame), "строк в", folder.resolve(), flush=True)
++    compare(cam, frame, folder, None, max_offset=args.max_offset)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/modbus_ethernet/tools/test_sensor_correction.py b/modbus_ethernet/tools/test_sensor_correction.py
+index ccb32cb..6e6806b 100644
+--- a/modbus_ethernet/tools/test_sensor_correction.py
++++ b/modbus_ethernet/tools/test_sensor_correction.py
+@@ -1,5 +1,8 @@
+ """Hardware-free checks: python3 -m unittest tools.test_sensor_correction"""
+ import unittest
++import json
++from tempfile import TemporaryDirectory
++from pathlib import Path
+ 
+ import cv2
+ import numpy as np
+@@ -7,7 +10,9 @@ import numpy as np
+ from server.line_camera import LineCamera
+ from server.sensor_correction import SensorCorrection, MODES
+ from tools.camera_web import CameraBench
+-from tools.correction_trial import measure_gap, shifts_from_target
++from tools.correction_trial import measure_gap, shifts_from_target, replay_height
++from tools.grain_wait import wait_frame
++from server import line_camera as lc
+ 
+ 
+ WINDOWS = [[0, 32], [96, 128]]
+@@ -27,7 +32,7 @@ def fixture():
+ 
+ 
+ def make(mode, **cfg):
+-    return SensorCorrection(dict(mode=mode, windows=WINDOWS, **cfg), 128)
++    return SensorCorrection(dict(mode=mode, windows=WINDOWS, **cfg), 128, 8)
+ 
+ 
+ class TestCorrection(unittest.TestCase):
+@@ -70,6 +75,67 @@ class TestCorrection(unittest.TestCase):
+                 np.testing.assert_array_equal(c.apply(raw[:8], stream=True), out[:8])
+         np.testing.assert_array_equal(raw, saved)
+ 
++    def test_phase_heights_and_boundaries(self):
++        for h in (2, 4, 6, 8, 16, 32):
++            raw = np.random.default_rng(h).integers(0, 256, (3*h, 128, 3), np.uint8)
++            ref = raw.copy()
++            for y in range(len(raw)):
++                if y % h in (0, h-1):
++                    continue
++                for x in range(1 - y % 2, 128, 2):
++                    left, right = (x-1 if x else 1), (x+1 if x < 127 else 126)
++                    ref[y,x,1] = (int(raw[y,left,1]) + int(raw[y,right,1]) + 1)//2
++            s = SensorCorrection({"mode": "phase"}, 128, h)
++            out = s.apply(raw)
++            np.testing.assert_array_equal(out, ref)
++            self.assertEqual(s.fixed, 3*(h-2))
++            self.assertEqual(s.delay, 0)
++            np.testing.assert_array_equal(out, np.vstack([s.apply(a, stream=True)
++                                                        for a in np.split(raw, 3)]))
++
++    def test_phase_no_amplitude_gate(self):
++        raw = np.full((16, 128, 3), (17, 90, 42), np.uint8)
++        raw[1::2, :, 1] = 36
++        raw[1:7:2, ::2, 1] = 123
++        raw[2:7:2, 1::2, 1] = 119
++        raw[8:] = raw[:8]
++        c = make("phase_rows", row_channels="G")
++        out = c.apply(raw)
++        self.assertTrue(np.all(out[:,:,1] == 63))
++        np.testing.assert_array_equal(raw[:,:,::2], out[:,:,::2])
++        self.assertEqual((c.fixed,c.adjusted,c.rejected), (12,8,0))
++        raw[0, :32] = 230
++        out = c.apply(raw)
++        self.assertEqual(c.rejected, 1)
++        np.testing.assert_array_equal(out[:2], make("phase").apply(raw)[:2])
++
++    def test_height_and_replay(self):
++        for h in (0, None, 3, 4.5):
++            with self.assertRaises(ValueError):
++                SensorCorrection({"mode": "phase"}, 128, h)
++        with self.assertRaises(ValueError):
++            make("phase").apply(fixture()[0][:10])
++        with TemporaryDirectory() as tmp:
++            path = Path(tmp) / "00_sdk.png"
++            self.assertIsNone(replay_height(path, None, 64))
++            path.with_name("report.json").write_text(json.dumps(dict(rows=64, piece_height=16)))
++            self.assertEqual(replay_height(path, None, 64), 16)
++            self.assertEqual(replay_height(path, 2, 64), 4)
++            with self.assertRaises(ValueError):
++                replay_height(path, 3, 64)
++
++    def test_trigger_piece_boundary(self):
++        for h in (2, 4, 6, 8, 16, 32):
++            pre = (128+h-1)//h
++            post = (1920+h-1)//h
++            blank = np.zeros((h, 2048, 3), np.uint8)
++            a, b = blank.copy(), blank.copy()
++            a[-1, 880:886, 2] = b[0, 880:886, 2] = 80
++            pieces = [blank]*(lc.SKIP_PIECES+max(8, 3*pre)+5) + [a,b] + [blank]*post
++            out = wait_frame(iter(pieces), h)
++            self.assertEqual(len(out), (pre+1+post)*h)
++            np.testing.assert_array_equal(out[(pre-1)*h:(pre+1)*h], np.vstack([a,b]))
++
+     def test_shift_sign_and_target(self):
+         frame = np.zeros((128, 128, 3), np.uint8)
+         for x in (20, 54, 89):
+@@ -109,5 +175,7 @@ class TestCorrection(unittest.TestCase):
+         with self.assertRaises(ValueError):
+             bench.apply(dict(revision=1, sensor_correction={"mode": "rgb"}))
+         self.assertEqual(bench.revision, 1)
+-        bench.apply(dict(revision=1, sensor_correction={"mode": "off"}))
++        bench.apply(dict(revision=1, sensor_correction={"mode": "phase_rows"}))
++        self.assertEqual(cam.sensor.piece_height, cam.height)
++        bench.apply(dict(revision=2, sensor_correction={"mode": "off"}))
+         self.assertIsNone(cam.sensor)

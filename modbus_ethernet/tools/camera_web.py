@@ -55,6 +55,7 @@ class CameraBench:
         self.segments = self._get("KSJ_AWAIBA_GetSegmentNum") or 0
         matrix = camera._load_color(dict(lc._flat_settings(), dark_subtract=False))
         self.settings = {
+            "sensor_correction": {"mode": "off", **lc._flat_settings().get("sensor_correction", {})},
             "white_balance": list(camera.white_balance),
             "ccm": (np.eye(3) if matrix is None else matrix).tolist(),
         }
@@ -105,9 +106,14 @@ class CameraBench:
         incoming = dict(incoming)
         revision = _number(incoming.pop("revision", None), 0, 2**53 - 1,
                            "revision", integer=True)
-        if not incoming or set(incoming) - {*HARDWARE, "ccm", "white_balance"}:
+        if not incoming or set(incoming) - {*HARDWARE, "ccm", "white_balance", "sensor_correction"}:
             raise ValueError("неизвестные или пустые настройки")
         software = {}
+        sensor = None
+        if "sensor_correction" in incoming:
+            cfg = incoming["sensor_correction"]
+            sensor = lc.SensorCorrection(cfg, self.width, self.camera.height)
+            software["sensor_correction"] = cfg
         if "white_balance" in incoming:
             software["white_balance"] = _vector(incoming["white_balance"], 3, 0.01, 5, "WB")
         if "ccm" in incoming:
@@ -163,6 +169,8 @@ class CameraBench:
                 if writes:
                     self.settle_until = time.monotonic() + SETTLE_SECONDS
 
+            if sensor is not None:
+                self.camera.sensor = None if sensor.mode == "off" else sensor
             self.settings.update(software)
             self.camera._set_color(self.settings["white_balance"], self.settings["ccm"])
             return self._state()
@@ -181,6 +189,9 @@ class CameraBench:
                 self._read_block()
 
             raw_bgr = np.concatenate([self._read_block().copy() for _ in range(PREVIEW_BLOCKS)])
+            if self.camera.sensor is not None and lc.FLIP_PIECES:
+                blocks = raw_bgr.reshape(PREVIEW_BLOCKS, *self.shape)
+                raw_bgr = blocks[:, ::-1].copy().reshape(raw_bgr.shape)
             raw = raw_bgr[:, :, ::-1]
             corrected = self.camera.process(raw_bgr)[:, :, ::-1]
             self.frame_id += 1

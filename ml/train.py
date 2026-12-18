@@ -15,6 +15,7 @@ from torch.utils.data import Dataset, DataLoader
 from torchvision import transforms
 
 from data_paths import ROOT, dataset_dir
+from modbus_ethernet.server.model_input import encode_model_color, model_color_space
 from tiny_cnn import tiny_cnn_s
 
 SEED = 42
@@ -94,7 +95,7 @@ class LabeledDataset(Dataset):
         image = cv2.imread(path, flags=cv2.IMREAD_COLOR)
         if image is None:
             raise RuntimeError(f'не читается: {path}')
-        # Модель обучается на RGB -> на устройстве тоже кормить RGB.
+        # Геометрические аугментации выполняются в RGB.
         image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
 
         if self.transform is not None:
@@ -106,7 +107,7 @@ class LabeledDataset(Dataset):
         return image, label
 
 
-def return_transforms(width: int, height: int | None = None):
+def return_transforms(width: int, height: int | None = None, color_space='rgb'):
     """У train/val и RKNN одинаковые размеры, fill и нормализация.
 
     Для 32x32 старый порядок аугментаций оставлен без изменений.
@@ -130,13 +131,13 @@ def return_transforms(width: int, height: int | None = None):
             ResizePad(width, height),
             transforms.ToTensor(),
         ]
-    train_transform = transforms.Compose(train_ops)
-    val_transform = transforms.Compose([
-        transforms.ToPILImage(),
-        ResizePad(width, height),
-        transforms.ToTensor(),
-    ])
-    return train_transform, val_transform
+    val_ops = [transforms.ToPILImage(), ResizePad(width, height), transforms.ToTensor()]
+    if model_color_space(color_space) == 'lab':
+        # Convert after geometry, including the black padding, just as on the NPU path.
+        lab = transforms.Lambda(lambda img: encode_model_color(np.asarray(img), 'lab'))
+        train_ops.insert(-1, lab)
+        val_ops.insert(-1, lab)
+    return transforms.Compose(train_ops), transforms.Compose(val_ops)
 
 
 def evaluate(model, loader, loss_fn, device):
@@ -156,14 +157,14 @@ def main():
     parser = argparse.ArgumentParser(description='Обучение / экспорт TinyCNN для RKNN')
     parser.add_argument('--width', type=int, default=32, help='ширина, по умолчанию 32')
     parser.add_argument('--height', type=int, default=32, help='высота, по умолчанию 32')
+    parser.add_argument('--color-space', choices=('rgb', 'lab'), default='rgb')
     parser.add_argument('--epochs', type=int, default=20)
     parser.add_argument('--weights', default=None,
                         help='существующий .pth: инициализация обучения или экспорт')
     parser.add_argument('--export-only', action='store_true',
                         help='только экспорт весов из --weights, без обучения')
     parser.add_argument('--config-out', default=None,
-                        help='путь YAML; по умолчанию models.yaml для 32x32, '
-                             'models_ШИРИНАxВЫСОТА.yaml для прямоугольника')
+                        help='путь YAML; имя по умолчанию зависит от размера и цветового пространства')
     args = parser.parse_args()
     width, height = args.width, args.height
     if width <= 0 or height <= 0 or args.epochs < 1:
@@ -175,12 +176,13 @@ def main():
     val_data_path = dataset_dir("test")
     model_path = ROOT / "ml" / "models"
     batch_size = 8
-    config_out = args.config_out or (
-        'models.yaml' if width == height == 32 else f'models_{width}x{height}.yaml'
-    )
+    suffix = '' if width == height == 32 else f'_{width}x{height}'
+    if args.color_space == 'lab':
+        suffix = f'_{width}x{height}_lab'
+    config_out = args.config_out or f'models{suffix}.yaml'
 
     # Список классов обязателен также при экспорте готовых весов.
-    train_transform, val_transform = return_transforms(width, height)
+    train_transform, val_transform = return_transforms(width, height, args.color_space)
     train_dataset = LabeledDataset(train_data_path, transform=train_transform)
     print(f'классы: {train_dataset.class_to_idx}')
     device = 'cuda' if torch.cuda.is_available() and not args.export_only else 'cpu'
@@ -232,7 +234,6 @@ def main():
 
     best_model.eval().cpu()
     stamp = datetime.datetime.now().strftime('%d-%m-%Y_%H-%M-%S')
-    suffix = '' if width == height == 32 else f'_{width}x{height}'
     os.makedirs(model_path, exist_ok=True)
     os.makedirs('onnx', exist_ok=True)
     os.makedirs('output', exist_ok=True)
@@ -257,6 +258,7 @@ def main():
         'onnx': onnx_path,
         'rknn': rknn_path,
         'input_size': [1, 3, height, width],
+        'color_space': args.color_space,
         'mean_values': [[0, 0, 0]],
         'std_values': [[255, 255, 255]],
         'classes': train_dataset.classes,
@@ -264,7 +266,7 @@ def main():
     }
     with open(config_out, 'w', encoding='utf-8') as f:
         yaml.safe_dump(models_info, f, allow_unicode=True, sort_keys=False)
-    print(f'{config_out} обновлён; вход: {width}x{height}')
+    print(f'{config_out} обновлён, вход {width}x{height} {args.color_space.upper()}')
 
 
 if __name__ == '__main__':

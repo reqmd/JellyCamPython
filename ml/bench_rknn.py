@@ -17,6 +17,9 @@ import numpy as np
 import yaml
 from rknnlite.api import RKNNLite
 
+from data_paths import ROOT
+from modbus_ethernet.server.model_input import encode_model_color, model_color_space
+
 # ---------------------------------------------------------------- настройки
 CONFIG_PATH = 'models.yaml'
 TEST_IMAGE = None            # None -> случайный шум нужного размера
@@ -66,12 +69,13 @@ def main():
     with open(args.config, 'r', encoding='utf-8') as f:
         cfg = yaml.safe_load(f)
     _, _, height, width = cfg['input_size']
+    color_space = model_color_space(cfg.get('color_space', 'rgb'))
     rknn_path = cfg['rknn']
 
     if not os.path.exists(rknn_path):
         raise FileNotFoundError(f'нет модели: {rknn_path}')
 
-    # Вход NPU: uint8 RGB, БЕЗ деления на 255 — нормализацию по
+    # Вход NPU: uint8 RGB/Lab, БЕЗ деления на 255 — нормализацию по
     # mean_values/std_values выполняет сам NPU по конфигу сборки.
     if args.image:
         bgr = cv2.imread(args.image, flags=cv2.IMREAD_COLOR)
@@ -81,7 +85,7 @@ def main():
     else:
         img = np.random.randint(0, 255, (height, width, 3), dtype=np.uint8)
 
-    img = np.expand_dims(img, 0)           # [1, H, W, 3], NHWC
+    img = np.expand_dims(encode_model_color(img, color_space), 0)           # [1, H, W, 3], NHWC
 
     rknn = RKNNLite()
     try:

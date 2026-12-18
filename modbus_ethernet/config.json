@@ -25,7 +25,7 @@
     "valve_file": "valves.json"
   },
   "sorting": {
-    "model_config": "../models_grain_usb.yaml",
+    "model_config": "../models_48x48_lab.yaml",
     "reject_classes": ["1"],
     "mirror_x": true,
     "save_dir": "",
@@ -41,6 +41,16 @@
     "centroid_late_ms": 1.0
   },
   "camera": {
+    "sensor_correction": {
+    "mode": "phase_rows",
+    "max_offset": 32,
+    "tolerance": 8,
+    "row_channels": "BGR",
+    "windows": [
+        [448, 512],
+        [1488, 1552]
+        ]
+    },
     "flat_field": false,
     "flat_mode": "peak",
     "flat_target": 156,
@@ -50,7 +60,7 @@
       280,
       1570
     ],
-    "median": 3,
+    "median": 1,
     "dark_subtract": false,
     "white_balance": [1.75, 1.00, 1.00],
     "ccm": [
@@ -61,7 +71,7 @@
     "gain": 225,
     "gain_cycle_on_open": true,
     "black_level": 142,
-    "sensitivity": 0,
+    "sensitivity": 1,
     "capture_backend": "cpp",
     "capture_batch": {
       "enabled": true,

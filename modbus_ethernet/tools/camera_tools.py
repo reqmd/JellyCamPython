@@ -347,8 +347,11 @@ def snapshot(seconds=3.0):
     stop()
 
     # Те же поправки, что в работе.
-    pieces = [process(p_) for p_ in pieces]
-    rows = np.concatenate(pieces)
+    if cam.sensor is not None and cam.sensor.shifts:
+        rows = process(np.concatenate(pieces))
+    else:
+        pieces = [process(p_) for p_ in pieces]
+        rows = np.concatenate(pieces)
     # То же отличие от фона, что считает детектор: по каналам, за вычетом
     # общего сдвига строки, максимум по трём каналам.
     d = rows[:, X0:X1].astype(np.int16) - bg[X0:X1]

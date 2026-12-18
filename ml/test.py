@@ -18,6 +18,7 @@ import yaml
 from rknnlite.api import RKNNLite
 
 from data_paths import dataset_dir
+from modbus_ethernet.server.model_input import encode_model_color, model_color_space
 
 # ---------------------------------------------------------------- настройки
 TEST_DIR = dataset_dir("test")   # папка с подпапками-классами
@@ -51,8 +52,8 @@ def resize_pad(image: np.ndarray, width: int, height: int | None = None,
     return canvas
 
 
-def preprocess(path: str, width: int, height: int | None = None):
-    """Файл -> (вход NPU [1,H,W,3] uint8 RGB, картинка BGR для превью).
+def preprocess(path: str, width: int, height: int | None = None, color_space='rgb'):
+    """Файл -> (вход NPU [1,H,W,3] uint8 RGB/Lab, картинка BGR для превью).
 
     В NPU идёт uint8 БЕЗ деления на 255: нормализацию выполняет сам NPU
     по mean_values/std_values, заданным при сборке модели.
@@ -63,7 +64,7 @@ def preprocess(path: str, width: int, height: int | None = None):
 
     padded = resize_pad(bgr, width, height)
     rgb = cv2.cvtColor(padded, cv2.COLOR_BGR2RGB)
-    return np.expand_dims(rgb, 0), padded
+    return np.expand_dims(encode_model_color(rgb, color_space), 0), padded
 
 
 def softmax(x: np.ndarray) -> np.ndarray:
@@ -120,6 +121,7 @@ def stats(name: str, samples_us) -> None:
 def main():
     parser = argparse.ArgumentParser(description='Проверка точности RKNN на устройстве')
     parser.add_argument('--config', default=CONFIG_PATH)
+    parser.add_argument('--test-dir', default=TEST_DIR)
     parser.add_argument('--samples', type=int, default=N_SAMPLES,
                         help='количество примеров; 0 — все изображения')
     parser.add_argument('--grid', default=GRID_PATH,
@@ -128,13 +130,14 @@ def main():
     with open(args.config, 'r', encoding='utf-8') as f:
         cfg = yaml.safe_load(f)
     _, _, height, width = cfg['input_size']
+    color_space = model_color_space(cfg.get('color_space', 'rgb'))
     classes = cfg['classes']
     rknn_path = cfg['rknn']
 
     if not os.path.exists(rknn_path):
         raise FileNotFoundError(f'нет модели: {rknn_path}')
 
-    samples = collect_samples(TEST_DIR, args.samples)
+    samples = collect_samples(args.test_dir, args.samples)
 
     rknn = RKNNLite()
     try:
@@ -144,10 +147,10 @@ def main():
             raise RuntimeError('init_runtime failed')
 
         print(f'модель: {rknn_path}')
-        print(f'классы: {classes}   вход: {width}x{height}')
+        print(f'классы: {classes}   вход: {width}x{height} {color_space.upper()}')
         print(f'картинок: {len(samples)}\n')
 
-        warm_input, _ = preprocess(samples[0][0], width, height)
+        warm_input, _ = preprocess(samples[0][0], width, height, color_space)
         for _ in range(WARMUP):
             rknn.inference(inputs=[warm_input])
 
@@ -157,7 +160,7 @@ def main():
 
         for path, true_class in samples:
             t0 = time.perf_counter_ns()
-            npu_input, preview = preprocess(path, width, height)
+            npu_input, preview = preprocess(path, width, height, color_space)
             t1 = time.perf_counter_ns()
             out = rknn.inference(inputs=[npu_input])
             t2 = time.perf_counter_ns()

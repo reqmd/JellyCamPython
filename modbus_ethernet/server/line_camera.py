@@ -43,6 +43,7 @@ from . import diagnostic_capture as diag
 import numpy as np
 
 from . import valve_config
+from .sensor_correction import SensorCorrection
 from .batch_capture import BatchSettings, GrainBatch
 from .paths import CALIBRATION_DIR, calibration_input
 
@@ -239,7 +240,11 @@ def _band_from_config():
     if len(band) == 2 and 0 <= int(band[0]) < int(band[1]) <= SENSOR_WIDTH:
         X0, X1 = int(band[0]), int(band[1])
 
+# Ядро медианы, снимающей решётку с готового кадра. Только нечётное:
+# 1 отключает фильтр, 3 - рабочее значение, 5 уже портит детализацию
+# вдоль хода ленты. Подробности в take().
 
+MEDIAN_KERNEL = 3
 _band_from_config()
 
 
@@ -305,11 +310,6 @@ PROC_ROWS = LINES * 2
 # отдаёт неустоявшимися. Одной хватает с запасом, берём четыре - это
 # меньше 40 мс при LINES = 64.
 SKIP_PIECES = 4
-
-# Ядро медианы, снимающей решётку с готового кадра. Только нечётное:
-# 1 отключает фильтр, 3 - рабочее значение, 5 уже портит детализацию
-# вдоль хода ленты. Подробности в take().
-MEDIAN_KERNEL = 3
 
 # --------------------------------------------------------------------------
 # График яркости строки - то, что приложение читает из блоков 106 и 20366.
@@ -1092,6 +1092,7 @@ class LineCamera:
     def __init__(self):
         self.ksj = None
         self.width = self.height = self.channels = 0
+        self.sensor = None
         self._peak_profile = None     # медианы пустой ленты после dark / CCM
         self._peak_band = None
         self._peak_gain = None
@@ -1505,6 +1506,8 @@ class LineCamera:
                 self._measure_pipeline("cam_host", int(host * 1e9))
 
             if rc != 0:
+                if self.sensor is not None:
+                    self.sensor.reset()
                 prev_true = None
                 acc.clear()
                 if not gap_pending:
@@ -1621,7 +1624,13 @@ class LineCamera:
             acc = []
             seq += 1
             process_started = time.perf_counter_ns()
-            piece = self.process(piece)
+            if self.sensor is None:
+                piece = self.process(piece)
+            else:
+                piece = self.process(piece, stream=True)
+                delay_sec = self.sensor.delay * piece_sec / self.height
+                t_true -= delay_sec
+                lag += delay_sec * 1000
             self._measure_pipeline("cam_correct", time.perf_counter_ns() - process_started)
             calibration = self._calibration_frames
             rec = diag.current() if calibration is None else None
@@ -1978,7 +1987,9 @@ class LineCamera:
         want = (self.width, self.channels)
         bg_file = calibration_input(BG_FILE)
         bg_rows_file = bg_file.with_name(BG_ROWS_FILE.name)
-        if self._peak_gain is not None:
+        if self.sensor is not None:
+            print(f"  камера: новый фон в памяти для {self.sensor.mode}")
+        elif self._peak_gain is not None:
             # Даже при малом среднем расхождении старый фон может быть
             # снят с другими коэффициентами или границами рабочей полосы.
             print("  камера: переснимаю фон с выравниванием peak")
@@ -2023,6 +2034,9 @@ class LineCamera:
             rows += piece.shape[0]
         rows_bg = np.vstack(cal)[:BG_ROWS]
         bg = np.median(rows_bg, axis=0).astype(np.uint8)
+        if self.sensor is not None:
+            self.bg_rows = rows_bg
+            return bg
         CALIBRATION_DIR.mkdir(parents=True, exist_ok=True)
         np.save(BG_FILE, bg)
         np.save(BG_ROWS_FILE, rows_bg)
@@ -2037,12 +2051,18 @@ class LineCamera:
     def flat_active(self):
         return self.flat2 is not None or self._peak_gain is not None
 
-    def process(self, piece):
+    def process(self, piece, *, stream=False):
         """
         Вычесть чёрное, применить fixed-выравнивание, баланс белого и CCM.
         Peak-выравнивание выполняется после цветовых поправок в полосе HMI.
         Снимок (--snap) и детектор используют одни и те же поправки.
         """
+        if self.sensor is not None:
+            piece = self.sensor.apply(piece, stream=stream)
+        return self.process_color(piece)
+
+    def process_color(self, piece):
+        """Common colour stage for production and comparisons of the same SDK data."""
         raw = piece
         n = piece.shape[0]
         if self.dark2 is not None:
@@ -2112,6 +2132,16 @@ class LineCamera:
 
     def _load_color(self, cfg):
         """Загрузить темновую и цветовые поправки из секции camera."""
+        try:
+            sensor = SensorCorrection(cfg.get("sensor_correction", {}), self.width, self.height)
+        except ValueError as exc:
+            raise CameraError(f"camera.sensor_correction: {exc}") from exc
+        self.sensor = None if sensor.mode == "off" else sensor
+        if self.sensor is not None:
+            if self.channels != 3 or self.height % 2:
+                raise CameraError("sensor_correction: нужны пары строк BGR24")
+            print(f"  камера: sensor_correction={sensor.mode}, "
+                  f"задержка RGB {sensor.delay} строк, сдвиги BGR {sensor.shifts}")
         self.dark2 = None
         self._tiles = {}
         if cfg.get("dark_subtract"):
@@ -2289,6 +2319,10 @@ class LineCamera:
         # край полосы. Соседей убрано - сколько раз предмет, торчавший за
         # край кадра, был заменён пустым фоном вместо того, чтобы резаться.
         extra = ""
+        if self.sensor is not None:
+            s = self.sensor
+            extra += (f", {s.mode}: сетка {s.fixed} строк, выровнено {s.adjusted} пар, "
+                      f"по окнам пропущено {s.rejected} пар")
         batch = self._batch
         if batch is not None and not batch.done:
             extra += f", накопление: {batch.progress()}"

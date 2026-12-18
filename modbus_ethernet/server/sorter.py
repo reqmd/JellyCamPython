@@ -50,6 +50,7 @@ import numpy as np
 from . import valves
 from .gc_monitor import SessionGC, rss_mib
 from . import diagnostic_capture as diag
+from .model_input import encode_model_color, model_color_space
 from .paths import RUNS_DIR, SERVER_DIR, STATE_DIR, existing_file
 from .valve_config import (CONFIG, HERE, REGISTERS, VALVE_BASE,
                           VALVE_COUNT_REG)
@@ -224,6 +225,7 @@ class Classifier:
             cfg = yaml.safe_load(f)
 
         # YAML: [N, C, H, W]. Раньше предполагался квадратный вход.
+        self.color_space = model_color_space(cfg.get("color_space", "rgb"))
         shape = cfg["input_size"]
         if len(shape) != 4 or int(shape[1]) != 3:
             raise ValueError(f"неожиданный вход NCHW: {shape}")
@@ -274,7 +276,8 @@ class Classifier:
 
         # Первый вывод после загрузки в разы медленнее остальных: NPU
         # прогревается. Делаем это сразу, иначе опоздает первый предмет.
-        dummy = np.zeros((1, self.height, self.width, 3), np.uint8)
+        black = np.zeros((self.height, self.width, 3), np.uint8)
+        dummy = encode_model_color(black, self.color_space)[None]
         for _ in range(10):
             self.rknn.inference(inputs=[dummy])
         t = time.monotonic()
@@ -343,6 +346,8 @@ class Classifier:
             padded = resize_pad(crop_bgr, self.width, self.height)
             rgb = cv2.cvtColor(padded, cv2.COLOR_BGR2RGB)
             inp = np.expand_dims(rgb, 0)
+        if self.color_space == 'lab':
+            inp = encode_model_color(inp[0], self.color_space)[None]
         before_rknn = time.perf_counter_ns()
         cpu_before = time.thread_time_ns()
         out = self.rknn.inference(inputs=[inp])
@@ -353,8 +358,11 @@ class Classifier:
         e = np.exp(logits - logits.max())
         confidence = float(e[idx] / e.sum())
         end = time.perf_counter_ns()
+        prepare_ms = (before_rknn - start) / 1e6
+        if npu_input is not None and self.color_space == 'rgb':
+            prepare_ms = 0.0  # RGB preparation was timed in the cut worker.
         return (self.classes[idx], confidence, {
-            'Подг': (before_rknn-start) / 1e6 if npu_input is None else 0.0,
+            'Подг': prepare_ms,
             'RKNN': (after_rknn-before_rknn) / 1e6,
             'Рез': (end-after_rknn) / 1e6,
             'RKNN_CPU': (cpu_after-cpu_before) / 1e6,
@@ -846,7 +854,7 @@ def _start():
           f"полоса снимка={'ON' if line_camera.STREAM_SNAPSHOT_BAND else 'OFF'} "
           f"индекс TRACK={'ON' if line_camera.STREAM_TRACK_INDEX else 'OFF'}")
     model = _classifier
-    print(f"  Модель: {f'{model.width}x{model.height} | классы={model.classes}' if model is not None else 'не готова'} "
+    print(f"  Модель: {f'{model.width}x{model.height} {model.color_space.upper()} | классы={model.classes}' if model is not None else 'не готова'} "
           f"| отбиваем={reject}")
     print(f"  Клапаны: {len(zones)} | задержка={_delay_ms:.2f} мс | импульс={_duration_ms:.2f} мс "
           f"| инверсия={'ON' if CFG['mirror_x'] else 'OFF'}")
@@ -1258,7 +1266,8 @@ def _worker(core):
             if core == NPU_CORES[0]:
                 _classifier = model
             _ready_cores.add(core)
-        print(f"NPU READY backend={model.backend} core={core} model={model.model} input={model.width}x{model.height} "
+        print(f"NPU READY backend={model.backend} core={core} model={model.model} "
+              f"input={model.width}x{model.height} color_space={model.color_space.upper()} "
               f"infer_ms={model.infer_ms:.2f}")
     except Exception as e:
         with _lock:

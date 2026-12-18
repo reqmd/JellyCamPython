@@ -8,6 +8,7 @@ import yaml
 from rknn.api import RKNN
 
 from data_paths import dataset_dir
+from modbus_ethernet.server.model_input import encode_model_color, model_color_space
 
 CONFIG_PATH = 'models_grain_usb.yaml'
 DATASET_TXT = 'dataset.txt'
@@ -47,7 +48,9 @@ def make_calib_list(image_root: str,
     не по тем данным, которые модель видит в работе.
     """
     with open(config_path, 'r', encoding='utf-8') as f:
-        _, _, height, width = yaml.safe_load(f)['input_size']  # NCHW
+        cfg = yaml.safe_load(f)
+    _, _, height, width = cfg['input_size']  # NCHW
+    color_space = model_color_space(cfg.get('color_space', 'rgb'))
 
     exts = {'.png', '.jpg', '.jpeg', '.bmp'}
     paths = []
@@ -71,11 +74,19 @@ def make_calib_list(image_root: str,
             print(f'пропущено (не читается): {src}')
             continue
         dst = os.path.abspath(os.path.join(calib_dir, f'{i:04d}.png'))
-        # imwrite ожидает BGR и пишет корректный по цвету файл; toolkit
-        # прочитает его как RGB — ровно то, на чём обучалась модель.
-        cv2.imwrite(dst, resize_pad(image, width, height))
+        padded = resize_pad(image, width, height)
+        if color_space == 'lab':
+            rgb = cv2.cvtColor(padded, cv2.COLOR_BGR2RGB)
+            lab = encode_model_color(rgb, color_space)
+            # Store the three Lab bytes as PNG's R/G/B channels. The toolkit
+            # reads them in that order with quant_img_RGB2BGR=False.
+            padded = cv2.cvtColor(lab, cv2.COLOR_RGB2BGR)
+        if not cv2.imwrite(dst, padded):
+            raise IOError(f'не записан калибровочный файл {dst}')
         out_paths.append(dst)
 
+    if not out_paths:
+        raise RuntimeError('нет читаемых изображений для INT8-калибровки')
     with open(out_txt, 'w') as f:
         f.write('\n'.join(out_paths) + '\n')
     print(f'{out_txt}: {len(out_paths)} изображений {width}x{height} в {calib_dir}/')
@@ -115,8 +126,7 @@ def convert_to_rknn(config_path: str = CONFIG_PATH,
             mean_values=mean_values,
             std_values=std_values,
             target_platform=target,
-            # В train.py картинки конвертируются BGR->RGB, модель обучена на RGB.
-            # На устройстве после cv2.imread тоже нужен cvtColor в RGB.
+            # The PNG channels contain model input bytes in RGB or Lab order.
             quant_img_RGB2BGR=False,
         )
 
@@ -173,9 +183,12 @@ if __name__ == '__main__':
     parser.add_argument('--perf', action='store_true')
     args = parser.parse_args()
     with open(args.config, 'r', encoding='utf-8') as f:
-        _, _, h, w = yaml.safe_load(f)['input_size']
-    dataset = args.dataset or f'dataset_{w}x{h}.txt'
-    calib_dir = args.calib_dir or f'calib_{w}x{h}'
+        cfg = yaml.safe_load(f)
+    _, _, h, w = cfg['input_size']
+    color_space = model_color_space(cfg.get('color_space', 'rgb'))
+    suffix = f'{w}x{h}' if color_space == 'rgb' else f'{w}x{h}_lab'
+    dataset = args.dataset or f'dataset_{suffix}.txt'
+    calib_dir = args.calib_dir or f'calib_{suffix}'
     if not args.no_quantize:
         make_calib_list(args.train_dir, config_path=args.config,
                         out_txt=dataset, calib_dir=calib_dir, limit=args.limit)
