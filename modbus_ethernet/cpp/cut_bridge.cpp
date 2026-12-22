@@ -153,6 +153,59 @@ int jelly_cut(const uint8_t* rows, int rows_h, int rows_w, size_t row_stride,
     }
 }
 
+// Optional second step on an owned result. Old callers keep the original ABI.
+// No changes to boxes, centroids, detection masks or the raw snapshot.
+int jelly_cut_refine(void* handle, int mode, const uint8_t* background, int width,
+                     int threshold, int min_pixels, char* error, size_t error_size) {
+    try {
+        if (!handle || mode < 1 || mode > 4 || threshold < 0 || threshold > 254 ||
+            min_pixels < 1 || (mode == 1 && (!background || width <= 0)))
+            throw std::runtime_error("invalid grain correction settings");
+        auto& result = *static_cast<Result*>(handle);
+        for (auto& c : result.crops) {
+            if (mode == 1 && (c.x0 < 0 || c.x1 > width))
+                throw std::runtime_error("crop outside background profile");
+            cv::Mat keep(c.height, c.width, CV_8U);
+            for (int y = 0; y < c.height; ++y) {
+                auto* mask = keep.ptr<uint8_t>(y);
+                const auto* pixels = c.pixels.ptr<cv::Vec3b>(y);
+                for (int x = 0; x < c.width; ++x) {
+                    const auto& v = pixels[x];
+                    bool use;
+                    if (mode == 1) // red_delta, absolute column, promoted to int
+                        use = v[2] > background[3 * (c.x0 + x) + 2] + threshold;
+                    else if (mode == 2) // fixed mask for replay
+                        use = v[2] > threshold;
+                    else if (mode == 3)
+                        use = v[0] <= std::max(v[1], v[2]);
+                    else
+                        use = (v[0] | v[1] | v[2]) != 0;
+                    mask[x] = use ? 255 : 0;
+                }
+            }
+            if (mode <= 2) {
+                std::vector<std::vector<cv::Point>> contours;
+                cv::findContours(keep, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
+                keep.setTo(0);
+                cv::drawContours(keep, contours, -1, cv::Scalar(255), cv::FILLED);
+                if (cv::countNonZero(keep) < min_pixels) continue;
+            } else if (mode == 4) {
+                cv::erode(keep, keep, cv::Mat(), cv::Point(-1, -1), 1,
+                          cv::BORDER_CONSTANT, cv::Scalar(0));
+            }
+            cv::Mat out;
+            c.pixels.copyTo(out, keep);
+            if (cv::countNonZero(out.reshape(1))) c.pixels = std::move(out);
+        }
+        return 0;
+    } catch (const std::exception& e) {
+        err(error, error_size, e.what());
+    } catch (...) {
+        err(error, error_size, "unknown grain correction error");
+    }
+    return -1;
+}
+
 static int export_crops(void* handle, JellyCutItem* items, size_t item_capacity,
                         uint8_t* pixels, size_t pixel_capacity, double* center_rows,
                         int npu_width, int npu_height, double* prepare_ms,

@@ -10,7 +10,7 @@ import numpy as np
 
 from server import line_camera as lc
 from server.paths import SNAPSHOT_DIR
-from server.sensor_correction import SensorCorrection, WINDOWS, check_windows
+from server.sensor_correction import SensorCorrection, WINDOWS, check_windows, OUTPUT_MODE, OUTPUT_SHIFTS
 from .camera_tools import _grab
 
 
@@ -204,6 +204,15 @@ def compare(cam, frame, folder, band, empty=None, shifts_from=None, *, phase=Tru
         color = np.concatenate([cam.process_color(corrected[i:i+256])
                                 for i in range(0, len(frame), 256)])
         save(folder, name + "_color", color)
+        if name == "phase_rows":
+            # Compare identical sensor rows, including all internal block boundaries.
+            aligner = SensorCorrection(dict(settings, mode=OUTPUT_MODE), cam.width, cam.height)
+            synced = aligner.align_output(color)
+            save(folder, OUTPUT_MODE + "_color", synced)
+            report["modes"][OUTPUT_MODE] = dict(
+                color=metrics(synced, windows), delay_rows=aligner.delay,
+                output_shifts=settings.get("output_shifts", OUTPUT_SHIFTS))
+            del synced
         stats = dict(sdk=metrics(corrected, windows), color=metrics(color, windows),
                      grid_rows_fixed=sensor.fixed, pairs_adjusted=sensor.adjusted,
                      pairs_skipped=sensor.rejected)

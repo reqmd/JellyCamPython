@@ -29,7 +29,7 @@ def acquire(cam):
         yield (arr[::-1] if lc.FLIP_PIECES else arr).copy()
 
 
-def wait_frame(pieces, height, threshold=20, wait=30):
+def wait_frame(pieces, height, threshold=20, wait=30, target=None):
     """Порции BGR в хронологическом порядке. Строки сохраняются без коррекции."""
     for _ in range(lc.SKIP_PIECES):
         next(pieces)
@@ -39,7 +39,9 @@ def wait_frame(pieces, height, threshold=20, wait=30):
     warmup = [next(pieces) for _ in range(max(8, 3 * before))]
     history = deque(warmup[-before:], maxlen=before)
     ref = np.rint(np.mean([p[:, LEFT:STOP, ::2] for p in warmup], axis=0)).astype(np.int16)
-    print(f"ГОТОВО. Подайте зёрна в центр (X {LEFT}–{STOP-1}). Ожидание {wait:g} с.", flush=True)
+    what = (f"мишень (полоса анализа X {target[0]}–{target[1]-1})" if target
+            else f"зёрна в центр (X {LEFT}–{STOP-1})")
+    print(f"ГОТОВО. Подайте {what}. Ожидание {wait:g} с.", flush=True)
     end = time.monotonic() + wait
     last = np.zeros((1, STOP-LEFT), np.uint8)
     while time.monotonic() < end:
@@ -65,7 +67,16 @@ def main():
     parser.add_argument("--wait", type=float, default=30, help="Ожидать до 30 секунд по умолчанию")
     parser.add_argument("--threshold", type=int, default=20, help="Порог изменения B или R")
     parser.add_argument("--max-offset", type=int, default=32, help="Лимит поправки для сравнения 0–64")
+    parser.add_argument("--target", type=int, nargs=2, metavar=("LEFT","STOP"),
+                        help="Измерить сдвиг R и B на движущейся нейтральной мишени")
     args = parser.parse_args()
+    if args.target:
+        l, r = args.target
+        if not LEFT <= l < r <= STOP or r-l < 64:
+            parser.error(f"Нужна полоса от 64 пикселей внутри [{LEFT},{STOP})")
+        windows = lc._flat_settings().get("sensor_correction", {}).get("windows", [])
+        if any(l < b and r > a for a,b in windows):
+            parser.error("Область анализа пересекает опорные окна")
     if not 0 <= args.max_offset <= 64:
         parser.error("--max-offset от 0 до 64")
     if not 1 <= args.wait <= 600 or not 1 <= args.threshold <= 255:
@@ -81,14 +92,14 @@ def main():
         if cam.width != 2048 or cam.height < 2 or cam.height % 2 or cam.channels != 3:
             parser.error("Ожидалась порция BGR24 шириной 2048 с чётной высотой")
         cam._load_flat()
-        frame = wait_frame(acquire(cam), cam.height, args.threshold, args.wait)
+        frame = wait_frame(acquire(cam), cam.height, args.threshold, args.wait, args.target)
     finally:
         cam.close()
     if frame is None:
         raise SystemExit("Нет срабатывания. Файлы не созданы. Проверьте зону подачи и порог.")
     folder.mkdir(parents=True, exist_ok=False)
     print("Сохранение", len(frame), "строк в", folder.resolve(), flush=True)
-    compare(cam, frame, folder, None, max_offset=args.max_offset)
+    compare(cam, frame, folder, args.target, max_offset=args.max_offset)
 
 
 if __name__ == "__main__":

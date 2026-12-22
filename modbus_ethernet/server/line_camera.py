@@ -44,6 +44,7 @@ import numpy as np
 
 from . import valve_config
 from .sensor_correction import SensorCorrection
+from .grain_input import CropCorrection
 from .batch_capture import BatchSettings, GrainBatch
 from .paths import CALIBRATION_DIR, calibration_input
 
@@ -71,7 +72,7 @@ EXPOSURE_MS = 0.12
 TRIGGER_MODE = 3            # 3 = фиксированная частота строк
 # Считываний в секунду, по две строки на считывание. Предельный темп
 # зависит от выдержки и размера порции. Проверка: ./run.sh camera-rate.
-FIXED_RATE = 4000.0
+FIXED_RATE = 5000.0
 # Усиление сегментов сенсора, как его принимает KSJ_AWAIBA_SetGain:
 # 0..255, больше - ярче (проверено перебором: 0 - лента около 135, 200 -
 # в 255). Читается обратно оно перевёрнутым: KSJ_AWAIBA_GetGain отдаёт
@@ -82,6 +83,7 @@ GAIN = 0
 
 from .valve_config import CONFIG as _LOG_CONFIG
 CUT_CONFIG = dict(_LOG_CONFIG.get("processing") or {})
+CROP_CORRECTION = CropCorrection.parse(CUT_CONFIG.get('crop_correction', {}))
 STREAM_MAX_ASSEMBLY_MS = CUT_CONFIG.get("max_track_assembly_ms", 0)
 CUT_ASYNC = bool(CUT_CONFIG.get("async_cut", False))
 CUT_BACKEND = str(CUT_CONFIG.get("cut_backend", "python")).lower()
@@ -736,13 +738,16 @@ class ObjectDetector:
             start = (max(first, lo - OBJECT_PAD) + 1) & ~1
             stop = (hi + OBJECT_PAD + 1) & ~1
             rows = self._rows(start, stop - start)
-            _, _, stats, _ = self._object_labels(rows)
+            # Keep the original foreground before opening/closing. A rejected
+            # neighbour still appears when copying a full-width strip.
+            edges = [] if batch.settings.guard_edges else None
+            _, _, stats, _ = self._object_labels(rows, edges)
             boxes = [(int(y), int(y + h)) for x, y, w, h, area in stats[1:]
                      if area >= MIN_AREA and h >= MIN_ROWS
                      and x >= EDGE_OLD and x + w <= X1 - X0 - EDGE_OLD
                      and y > 0 and y + h < len(rows)
                      and lo <= start + y + h // 2 < hi]
-            for strip, occupied, grains in self._batch_strips(rows, boxes):
+            for strip, occupied, grains in self._batch_strips(rows, boxes, edges, batch):
                 reason = batch.add(strip, occupied, grains)
                 if reason:
                     print(f"  камера: накопительный кадр готов, {reason}, {batch.progress()}")
@@ -750,7 +755,7 @@ class ObjectDetector:
         return []
 
     @staticmethod
-    def _batch_strips(rows, boxes):
+    def _batch_strips(rows, boxes, edges=None, batch=None):
         if not boxes:
             return
         occupied = np.zeros(len(rows), dtype=bool)
@@ -763,11 +768,23 @@ class ObjectDetector:
         for lo, hi in zip(changes[::2], changes[1::2]):
             lo = max(0, lo - 1) & ~1
             hi = min(len(rows), (hi + 2) & ~1)
+            if edges is not None:
+                original = lo, hi
+                while lo >= 2 and edges[lo]:
+                    lo -= 2
+                while hi < len(rows) and edges[hi-1]:
+                    hi += 2
+                if original != (lo, hi):
+                    batch.expanded += 1
             if strips and lo <= strips[-1][1]:
-                strips[-1] = strips[-1][0], hi
+                strips[-1] = min(strips[-1][0], lo), max(strips[-1][1], hi)
             else:
                 strips.append((lo, hi))
         for lo, hi in strips:
+            if edges is not None and (edges[lo] or edges[hi-1]):
+                # Cannot find a clean cut inside the actual camera history.
+                batch.unsafe += 1
+                continue
             grains = sum(lo <= y < hi for y, _ in boxes)
             yield rows[lo:hi].copy(), int(occupied[lo:hi].sum()), grains
 
@@ -839,7 +856,7 @@ class ObjectDetector:
                 return self.piece_pipeline[index]
         return 0.0, 0.0
 
-    def _object_labels(self, rows):
+    def _object_labels(self, rows, edge_rows=None):
         d = rows[:, X0:X1].astype(np.int16) - self.full_bg[X0:X1].astype(
             np.int16)
         d -= _row_median(d[:, ::8])
@@ -848,6 +865,12 @@ class ObjectDetector:
         # .any(axis=2) - 0,1 мс вместо 1,7.
         mask = ((np.maximum(np.maximum(d[..., 0], d[..., 1]), d[..., 2]) > TH)
                 .astype(np.uint8) * 255)
+        if edge_rows is not None:
+            # A run of five adjacent foreground pixels also catches thin
+            # remnants that disappear in the 3x3 opening. Ignore isolated noise.
+            runs = cv2.erode(mask, np.ones((1, 5), np.uint8),
+                             borderType=cv2.BORDER_CONSTANT, borderValue=0)
+            edge_rows.extend(runs.any(axis=1))
         mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, self.ker_open)
         mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, self.ker_close)
         return cv2.connectedComponentsWithStats(mask, connectivity=8)
@@ -901,6 +924,8 @@ class ObjectDetector:
                 # снимках, по которым её учили.
                 crop = cv2.medianBlur(crop, MEDIAN_KERNEL)
             crop[filled == 0] = 0
+            if CROP_CORRECTION.mode != 'off':
+                crop = CROP_CORRECTION.apply(crop, X0 + x, self.full_bg)
             obj = {
                 "x0": X0 + x, "x1": X0 + x + w,
                 "row0": start + y, "row1": start + y + h,
@@ -2059,7 +2084,10 @@ class LineCamera:
         """
         if self.sensor is not None:
             piece = self.sensor.apply(piece, stream=stream)
-        return self.process_color(piece)
+        piece = self.process_color(piece)
+        if self.sensor is not None and self.sensor.output_rgb:
+            piece = self.sensor.align_output(piece, stream=stream)
+        return piece
 
     def process_color(self, piece):
         """Common colour stage for production and comparisons of the same SDK data."""
@@ -2141,6 +2169,7 @@ class LineCamera:
             if self.channels != 3 or self.height % 2:
                 raise CameraError("sensor_correction: нужны пары строк BGR24")
             print(f"  камера: sensor_correction={sensor.mode}, "
+                  f"phase_backend={sensor.phase_backend}, "
                   f"задержка RGB {sensor.delay} строк, сдвиги BGR {sensor.shifts}")
         self.dark2 = None
         self._tiles = {}

@@ -1,12 +1,18 @@
-"""Jelly4. Full-width BGR8 rows, chronological order, before WB/CCM."""
+"""Jelly4. Full-width chronological BGR8 rows. Optional alignment after colour."""
+import ctypes as ct
 import math
 
 import cv2
 import numpy as np
 
+from .paths import CPP_BUILD_DIR
 
+
+OUTPUT_MODE = "phase_rows_output_rgb"
+# Estimated on the final barley image, not on SDK data. Positive dx reads to the right.
+OUTPUT_SHIFTS = {"R": [1.5, -1.0], "B": [1.0, -0.5]}
 MODES = ("off", "grid", "rows", "grid_rows", "rgb", "grid_rgb", "grid_rows_rgb",
-         "phase", "phase_rows", "phase_rows_rgb")
+         "phase", "phase_rows", "phase_rows_rgb", OUTPUT_MODE)
 WINDOWS = [[448, 512], [1488, 1552]]
 
 
@@ -37,10 +43,13 @@ class SensorCorrection:
         self.width = width
         self.grid = "grid" in self.mode
         self.phase = self.mode.startswith("phase")
+        self.phase_backend = "n/a"
         self.piece_height = piece_height
         if self.phase and (type(piece_height) is not int or piece_height < 2 or piece_height % 2):
             raise ValueError("Для phase нужна чётная высота порции SDK от 2 строк")
         self.rows = "rows" in self.mode
+        self.output_rgb = self.mode == OUTPUT_MODE
+        self._native_rgb = None
         self.shifts = {}
         self.delay = 0
         self.history = 0
@@ -59,13 +68,41 @@ class SensorCorrection:
             self.row_channels = cfg.get("row_channels", "BGR")
             if self.row_channels not in ("BGR", "G"):
                 raise ValueError("row_channels: BGR или G")
+        self._native = None
+        if self.phase and self.rows:
+            backend = cfg.get("phase_backend", "python")
+            if backend not in ("python", "cpp"):
+                raise ValueError("phase_backend: python или cpp")
+            self.phase_backend = backend
+            if backend == "cpp":
+                path = CPP_BUILD_DIR / "libjelly_phase.so"
+                try:
+                    lib = ct.CDLL(str(path))
+                    func = lib.jelly_phase_rows_v1
+                    if self.output_rgb:
+                        self._native_rgb = lib.jelly_align_output_v1
+                        self._native_rgb.argtypes = [ct.c_void_p]*2 + [ct.c_int]*8
+                        self._native_rgb.restype = ct.c_int
+                except (OSError, AttributeError) as exc:
+                    raise ValueError(f"Не удалось загрузить {path}. Проверьте сборку по TUNING.md. {exc}") from exc
+                func.argtypes = [ct.c_void_p] + [ct.c_int]*7 + [ct.c_double, ct.c_double, ct.c_int]
+                func.restype = ct.c_int
+                self._native = func
+                self._args = (width, piece_height, *self.windows[0], *self.windows[1],
+                              self.limit, self.tolerance, self.row_channels == "G")
         if "rgb" in self.mode:
-            shifts = cfg.get("shifts")
+            field = "output_shifts" if self.output_rgb else "shifts"
+            shifts = cfg.get(field, OUTPUT_SHIFTS if self.output_rgb else None)
             for channel, name in [(2, "R"), (0, "B")]:
                 pair = shifts.get(name) if isinstance(shifts, dict) else None
                 if not isinstance(pair, (list, tuple)) or len(pair) != 2:
-                    raise ValueError(f"нужен измеренный shifts.{name} = [dx, dy]")
+                    raise ValueError(f"нужен измеренный {field}.{name} = [dx, dy]")
                 self.shifts[channel] = tuple(number(v, -4, 4, name) for v in pair)
+            if self.output_rgb:
+                # OpenCV INTER_LINEAR uses 32 phases per pixel. Match it in C++.
+                self._offsets = tuple(round(v*32) for ch in (2, 0) for v in self.shifts[ch])
+                self.shifts = {ch: tuple(round(v*32)/32 for v in pair)
+                               for ch, pair in self.shifts.items()}
             # Even delay preserves parity for downstream per-row calibration.
             ys = [0.] + [dy for dx, dy in self.shifts.values()]
             self.delay = 2 * math.ceil(max(ys) / 2)
@@ -154,14 +191,37 @@ class SensorCorrection:
         n = len(piece)
         if not n or n % 2 or piece.shape != (n, self.width, 3) or piece.dtype != np.uint8:
             raise ValueError("ожидались пары строк BGR8 на всю ширину сенсора")
-        if self.phase:
-            piece = self._correct_phase(piece)
-        elif self.grid:
-            piece = self._correct_grid(piece)
-        if self.rows:
-            piece = self._correct_pairs(piece)
-        if not self.shifts:
+        if self._native is not None:
+            h = self.piece_height
+            if n % h:
+                raise ValueError(f"phase: нужно целое число порций SDK по {h} строк")
+            piece = piece.copy(order="C")
+            good = self._native(piece.ctypes.data, n, *self._args)
+            self.fixed += n // h * (h-2)
+            self.adjusted += good
+            self.rejected += n // 2 - good
+        else:
+            if self.phase:
+                piece = self._correct_phase(piece)
+            elif self.grid:
+                piece = self._correct_grid(piece)
+            if self.rows:
+                piece = self._correct_pairs(piece)
+        if self.output_rgb or not self.shifts:
             return piece
+        return self._align(piece, stream)
+
+    def align_output(self, piece, *, stream=False):
+        """Align finished BGR pixels once, after the colour transform."""
+        if not self.output_rgb:
+            return piece
+        if (piece.dtype != np.uint8 or not len(piece)
+                or piece.shape != (len(piece), self.width, 3)):
+            raise ValueError("для совмещения нужен BGR8 полной ширины")
+        return self._align(piece, stream)
+
+    def _align(self, piece, stream):
+        n = len(piece)
         start = 0
         if stream and self.history:
             if self.tail is None:
@@ -169,6 +229,14 @@ class SensorCorrection:
             piece = np.concatenate((self.tail, piece))
             self.tail = piece[-self.history:].copy()
             start = self.history - self.delay
+        if self._native_rgb is not None:
+            piece = np.ascontiguousarray(piece)
+            result = np.empty((n, self.width, 3), dtype=np.uint8)
+            rc = self._native_rgb(piece.ctypes.data, result.ctypes.data,
+                                  self.width, len(piece), start, n, *self._offsets)
+            if rc != 0:
+                raise ValueError("некорректные размеры или сдвиги выходного RGB")
+            return result
         result = piece[start:start+n].copy()
         for ch, (dx, dy) in self.shifts.items():
             if dx == dy == 0:

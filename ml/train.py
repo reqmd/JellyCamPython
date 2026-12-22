@@ -16,7 +16,7 @@ from torchvision import transforms
 
 from data_paths import ROOT, dataset_dir
 from modbus_ethernet.server.model_input import encode_model_color, model_color_space
-from tiny_cnn import tiny_cnn_s
+from tiny_cnn import tiny_cnn_m
 
 SEED = 42
 random.seed(SEED)
@@ -186,7 +186,7 @@ def main():
     train_dataset = LabeledDataset(train_data_path, transform=train_transform)
     print(f'классы: {train_dataset.class_to_idx}')
     device = 'cuda' if torch.cuda.is_available() and not args.export_only else 'cpu'
-    model = tiny_cnn_s(num_classes=len(train_dataset.classes)).to(device)
+    model = tiny_cnn_m(num_classes=len(train_dataset.classes)).to(device)
     if args.weights:
         # Веса должны относиться к той же архитектуре и тем же классам.
         state = torch.load(args.weights, map_location=device, weights_only=True)

@@ -5,6 +5,7 @@ from time import perf_counter_ns
 
 import numpy as np
 
+from ..grain_input import MODES
 from ..paths import CPP_BUILD_DIR
 
 
@@ -23,7 +24,7 @@ class _Stats(C.Structure):
 
 
 class CppCut:
-    def __init__(self, with_centroids=False, prepare_npu=False):
+    def __init__(self, with_centroids=False, prepare_npu=False, correction=None):
         library = CPP_BUILD_DIR / "libjelly_cut.so"
         if not library.exists():
             raise RuntimeError(f"нет C++ библиотеки вырезания: {library}")
@@ -34,6 +35,18 @@ class CppCut:
             C.c_int, C.c_int, C.c_int, C.POINTER(C.c_void_p),
             C.POINTER(_Stats), C.c_void_p, C.c_size_t]
         self.lib.jelly_cut.restype = C.c_int
+        self.refine = None
+        if correction is not None and correction.mode != 'off':
+            self.refine = getattr(self.lib, "jelly_cut_refine", None)
+            if self.refine is None:
+                raise RuntimeError("crop_correction: выполните make -C cpp libjelly_cut.so")
+            self.refine.argtypes = [C.c_void_p, C.c_int, C.c_void_p, C.c_int,
+                                    C.c_int, C.c_int, C.c_void_p, C.c_size_t]
+            self.refine.restype = C.c_int
+            self.mode = MODES.index(correction.mode)
+            self.threshold = (correction.red_delta if correction.mode == 'red_delta'
+                              else correction.red_threshold)
+            self.min_pixels = correction.min_pixels
         self.with_centroids = with_centroids
         export_args = [C.c_void_p, C.POINTER(_Item), C.c_size_t, C.c_void_p, C.c_size_t]
         if with_centroids:
@@ -85,6 +98,17 @@ class CppCut:
             raise RuntimeError(f"C++ вырезание: {error.value.decode(errors='replace')}")
         profile = None
         try:
+            if self.refine is not None and stats.count:
+                addr, columns = None, 0
+                if self.mode == MODES.index('red_delta'):
+                    bg = np.ascontiguousarray(snap['crop_bg'], dtype=np.uint8)
+                    if bg.ndim != 2 or bg.shape[1] != 3:
+                        raise ValueError("red_delta: нужен фон BGR [ширина, 3]")
+                    addr, columns = bg.ctypes.data, len(bg)
+                rc = self.refine(handle, self.mode, addr, columns, self.threshold,
+                                 self.min_pixels, error, len(error))
+                if rc != 0:
+                    raise RuntimeError(error.value.decode(errors='replace'))
             # Views hold one NumPy-owned output buffer per snapshot.
             output_bytes = stats.output_bytes
             prepare_ms = None

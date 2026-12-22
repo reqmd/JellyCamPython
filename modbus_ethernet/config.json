@@ -25,8 +25,9 @@
     "valve_file": "valves.json"
   },
   "sorting": {
-    "model_config": "../models_48x48_lab.yaml",
-    "reject_classes": ["1"],
+    "model_config": "../models_mask_new.yaml",
+    "reject_classes": ["0"],
+    "min_confidence": 0.0,
     "mirror_x": true,
     "save_dir": "",
     "npu_warmup_calls": 0,
@@ -38,19 +39,27 @@
     "ms_per_duration_unit": 0.5,
     "valve_timing": "centroid",
     "processing_budget_ms": 9.0,
-    "centroid_late_ms": 1.0
+    "centroid_late_ms": 1.0,
+    "class0_threshold": 0.88,
+    "save_limit": 3000,
+    "class0_threshold": null
   },
   "camera": {
     "sensor_correction": {
-    "mode": "phase_rows",
+    "mode": "phase_rows_output_rgb",
+    "phase_backend": "cpp",
     "max_offset": 32,
     "tolerance": 8,
     "row_channels": "BGR",
     "windows": [
         [448, 512],
         [1488, 1552]
-        ]
-    },
+    ],
+    "output_shifts": {
+        "R": [1.5, -1.0],
+        "B": [1.0, -0.5]
+    }
+  },
     "flat_field": false,
     "flat_mode": "peak",
     "flat_target": 156,
@@ -62,21 +71,27 @@
     ],
     "median": 1,
     "dark_subtract": false,
-    "white_balance": [1.75, 1.00, 1.00],
-    "ccm": [
-      [ 1.430579, -1.315054,  1.064933 ],
-      [-0.377640,  1.913431,  0.139529 ],
-      [-0.043440, -1.474614,  3.365959 ]
+    "white_balance": [
+      1.447226,
+      1.000000,
+      0.919255
     ],
-    "gain": 225,
+    "ccm": [
+        [ 1.128869, -0.416095,  0.033480 ],
+        [-0.353537,  1.746932, -0.570119 ],
+        [-0.156445, -0.676569,  1.656886 ]
+    ],
+    "gain": 235,
     "gain_cycle_on_open": true,
-    "black_level": 142,
+    "black_level": 120,
     "sensitivity": 1,
     "capture_backend": "cpp",
     "capture_batch": {
       "enabled": true,
       "expected_grains": 50,
-      "min_fill_percent": 70
+      "min_fill_percent": 70,
+      "guard_edges": true,
+      "trace_strips": true
     }
   },
   "logging": {
@@ -119,6 +134,12 @@
     "detection_backend": "cpp",
     "max_track_assembly_ms": 7.0,
     "tracker_batch": true,
-    "cut_prepare_npu": true
+    "cut_prepare_npu": true,
+    "crop_correction": {
+    "mode": "mask",
+    "red_threshold": 96,
+    "red_delta": 55,
+    "min_pixels": 10
+    }
   }
 }

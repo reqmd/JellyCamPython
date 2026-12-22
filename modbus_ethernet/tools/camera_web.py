@@ -12,6 +12,7 @@ import time
 import numpy as np
 
 from server import line_camera as lc
+from server.sensor_correction import OUTPUT_SHIFTS
 
 
 TOOLS = Path(__file__).resolve().parent
@@ -94,6 +95,7 @@ class CameraBench:
         return {
             "revision": self.revision, "width": self.width, "height": self.camera.height,
             "values": values, "readback": readings, "editable": supported,
+            "output_defaults": OUTPUT_SHIFTS,
             "exposure_ms": self._get("KSJ_ExposureTimeGet", value_type=c_float),
             "rate": self._get("KSJ_GetFixedFrameRateEx", value_type=c_float),
         }

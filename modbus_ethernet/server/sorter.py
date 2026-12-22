@@ -50,6 +50,7 @@ import numpy as np
 from . import valves
 from .gc_monitor import SessionGC, rss_mib
 from . import diagnostic_capture as diag
+from .grain_input import class0_rule, choose_class
 from .model_input import encode_model_color, model_color_space
 from .paths import RUNS_DIR, SERVER_DIR, STATE_DIR, existing_file
 from .valve_config import (CONFIG, HERE, REGISTERS, VALVE_BASE,
@@ -87,6 +88,7 @@ SORT_DEFAULTS = {
     "model_config": "../models.yaml",
     # Отбивать, только если сеть уверена хотя бы настолько. 0 - всегда.
     "min_confidence": 0.0,
+    "class0_threshold": None,
     # Ядро NPU: 0, 1, 2, или -1 - пусть выбирает сам.
     "npu_core": 0,
     # "python" = RKNNLite, "cpp" = постоянный контекст через libjelly_rknn.so.
@@ -234,7 +236,8 @@ class Classifier:
         if self.width <= 0 or self.height <= 0:
             raise ValueError(f"некорректный вход NCHW: {shape}")
         self.size = self.width  # обратная совместимость с внешними вызовами
-        self.classes = list(cfg["classes"])
+        self.classes = [str(c) for c in cfg["classes"]]
+        self.class_rule = class0_rule(self.classes, CFG["class0_threshold"])
         model = cfg["rknn"]
         if not os.path.isabs(model):
             model = os.path.normpath(os.path.join(os.path.dirname(path),
@@ -354,9 +357,7 @@ class Classifier:
         cpu_after = time.thread_time_ns()
         after_rknn = time.perf_counter_ns()
         logits = np.asarray(out[0], dtype=np.float64).ravel()
-        idx = int(np.argmax(logits))
-        e = np.exp(logits - logits.max())
-        confidence = float(e[idx] / e.sum())
+        idx, confidence = choose_class(logits, self.class_rule)
         end = time.perf_counter_ns()
         prepare_ms = (before_rknn - start) / 1e6
         if npu_input is not None and self.color_space == 'rgb':
@@ -835,6 +836,9 @@ def _start():
     zones = valve_zones()
     reject = list(CFG["reject_classes"])
     print(f"=== СОРТИРОВКА: СТАРТ | сессия={session} ===")
+    print(f"  Вход сети: {line_camera.CROP_CORRECTION} | "
+          f"class0_threshold={CFG['class0_threshold']} min_confidence={CFG['min_confidence']} "
+          f"reject_classes={reject}")
     cam = _camera_base or {}
     rate = cam.get('capture_rate', line_camera.FIXED_RATE) * line_camera.SENSOR_ROWS
     exposure = cam.get('exposure_ms', line_camera.EXPOSURE_MS)

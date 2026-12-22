@@ -127,7 +127,7 @@
             </select></label>
           </div>
           <p id="readback" class="hint" style="margin-top:8px"></p>
-          <h3>Коррекция до баланса белого</h3>
+          <h3>Коррекция сенсора и совмещение RGB</h3>
           <label>Режим<select name="sensor_mode">
             <option value="off">Исходный</option>
             <option value="grid">Сетка G</option>
@@ -135,7 +135,8 @@
             <option value="grid_rows">Сетка + строки</option>
             <option value="phase">Сетка G по высоте порции</option>
             <option value="phase_rows">Сетка по порции + строки</option>
-            <option value="phase_rows_rgb">Сетка по порции + строки + RGB</option>
+            <option value="phase_rows_rgb">Сетка по порции + строки + RGB до WB</option>
+            <option value="phase_rows_output_rgb">Сетка по порции + строки + RGB после CCM</option>
             <option value="rgb">Только совмещение RGB</option>
             <option value="grid_rgb">Сетка + RGB</option>
             <option value="grid_rows_rgb">Сетка + строки + RGB</option>
@@ -146,7 +147,7 @@
             <option value="BGR">Все по отдельности</option>
             <option value="G">Только G</option>
           </select></label>
-          <p class="hint">Сдвиги выборки относительно G в пикселях. Для RGB нужны обе пары с мишени.</p>
+          <p class="hint">Сдвиги выборки относительно G в пикселях. Положительный dx сдвигает изображение влево, положительный dy — вверх. Для режима после CCM используются отдельные значения output_shifts.</p>
           <div class="wb">
             <label>R · dx<input type="number" name="rx" min="-4" max="4" step="any"></label>
             <label>R · dy<input type="number" name="ry" min="-4" max="4" step="any"></label>
@@ -225,6 +226,21 @@ async function api(path, body) {
   return data;
 }
 
+function shiftField(mode) {
+  return mode === "phase_rows_output_rgb" ? "output_shifts" : "shifts";
+}
+function loadShifts() {
+  const field = shiftField(elements.sensor_mode.value);
+  const pairs = state.values.sensor_correction[field] ??
+    (field === "output_shifts" ? state.output_defaults : {});
+  for (const ch of ["R","B"]) {
+    const pair = pairs?.[ch];
+    elements[ch.toLowerCase()+"x"].value = pair?.[0] ?? "";
+    elements[ch.toLowerCase()+"y"].value = pair?.[1] ?? "";
+  }
+}
+elements.sensor_mode.addEventListener("change", loadShifts);
+
 function loadState(nextState) {
   if (state && state.revision !== nextState.revision) {
     captures.clear();
@@ -245,11 +261,7 @@ function loadState(nextState) {
     (values.sensor_correction.mode.startsWith("phase") ? 32 : 24);
   elements.row_channels.value = values.sensor_correction.row_channels ?? "BGR";
   elements.sensor_mode.value = values.sensor_correction.mode;
-  for (const ch of ["R","B"]) {
-    const pair = values.sensor_correction.shifts?.[ch];
-    elements[ch.toLowerCase()+"x"].value = pair?.[0] ?? "";
-    elements[ch.toLowerCase()+"y"].value = pair?.[1] ?? "";
-  }
+  loadShifts();
   for (const mark of marks) mark.max = width - 1;
   $("settings-fields").disabled = false;
   const show = list => (list.length ? list.map(v => v ?? "—").join(" / ") : "—");
@@ -437,7 +449,7 @@ $("settings").addEventListener("submit", async event => {
     }
     shifts[ch] = pair.every(Number.isFinite) ? pair : null;
   }
-  values.sensor_correction = {...state.values.sensor_correction, mode, shifts,
+  values.sensor_correction = {...state.values.sensor_correction, mode, [shiftField(mode)]: shifts,
     max_offset: elements.max_offset.valueAsNumber, row_channels: elements.row_channels.value};
   for (const key of ["gain","black_level","sensitivity"]) {
     if (!elements[key].disabled && elements[key].value !== "") values[key] = Number(elements[key].value);

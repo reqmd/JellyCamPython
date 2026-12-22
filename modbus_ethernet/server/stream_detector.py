@@ -222,13 +222,15 @@ def make_stream_detector(base, cfg):
     threshold = int(cfg['TH'])
     edge = int(cfg['EDGE_OLD'])
     median_kernel = int(cfg['MEDIAN_KERNEL'])
+    correction = cfg.get('CROP_CORRECTION')
+    refine = correction is not None and correction.mode != 'off'
     cut_backend = str(cfg.get('CUT_BACKEND', 'python')).lower()
     if cut_backend not in ('python', 'cpp'):
         raise ValueError("processing.cut_backend: задайте python или cpp")
     center_timing = bool(cfg.get('CENTER_VALVE_TIMING', False))
     if cut_backend == 'cpp':
         from .backends.cpp_cut_backend import CppCut
-        cpp_cut = CppCut(with_centroids=center_timing,
+        cpp_cut = CppCut(with_centroids=center_timing, correction=correction,
                          prepare_npu=bool(cfg.get('CUT_PREPARE_NPU', False)))
     else:
         cpp_cut = None
@@ -596,6 +598,9 @@ def make_stream_detector(base, cfg):
                     if snapshot_band else self._rows(lo, hi-lo))
             return dict(track=track, lo=lo, hi=hi, x_offset=offset,
                         rows=rows,
+                        # Rebuilding the background replaces the full array.
+                        # Hold this version until the async worker finishes.
+                        crop_bg=self.full_bg if refine and correction.mode == 'red_delta' else None,
                         timings=(self._snapshot_timings(lo, hi) if snapshot_band
                                  else tuple((self.row_time(r), self.row_lag(r))
                                             for r in range(lo, hi))),
@@ -721,6 +726,8 @@ def make_stream_detector(base, cfg):
                     filled = np.zeros((h, w), np.uint8)
                     cv2.drawContours(filled, contours, -1, 255, thickness=cv2.FILLED)
                     crop = cv2.copyTo(roi, filled)
+                if refine:
+                    crop = correction.apply(crop, a, snap['crop_bg'])
                 t_front, lag = timings[r0-lo]
                 t_last, _ = timings[r1-1-lo]
                 obj = dict(x0=a,x1=b,row0=r0,row1=r1,
