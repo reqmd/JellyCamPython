@@ -62,3 +62,8 @@ __pycache__/
 /modbus_ethernet/cpp/build/
 /modbus_ethernet/cpp/libjelly_*.so
 /modbus_ethernet/libjelly_*.so
+
+# Local experiments. Only migrated metadata is versioned by default.
+/artifacts/models/*
+!/artifacts/models/legacy/
+/models*.yaml

@@ -23,6 +23,7 @@ struct Crop {
 };
 struct Result {
     std::vector<Crop> crops;
+    double scale_cap = 0.0;
     size_t output_bytes = 0;
     int at_edge = 0;
     int invalid = 0;
@@ -206,6 +207,21 @@ int jelly_cut_refine(void* handle, int mode, const uint8_t* background, int widt
     return -1;
 }
 
+// One handle belongs to one snapshot. Compute area before resizing.
+int jelly_cut_input_policy(void* handle, double cap, int* areas, size_t count) {
+    if (!handle || !std::isfinite(cap) || cap < 0) return -1;
+    auto& result = *static_cast<Result*>(handle);
+    if (count != result.crops.size()) return -1;
+    result.scale_cap = cap;
+    if (areas) {
+        for (size_t i=0; i<count; ++i) {
+            const auto& m = result.crops[i].pixels;
+            areas[i] = jelly::foreground_area(m.data, m.cols, m.rows, m.step[0]);
+        }
+    }
+    return 0;
+}
+
 static int export_crops(void* handle, JellyCutItem* items, size_t item_capacity,
                         uint8_t* pixels, size_t pixel_capacity, double* center_rows,
                         int npu_width, int npu_height, double* prepare_ms,
@@ -227,7 +243,7 @@ static int export_crops(void* handle, JellyCutItem* items, size_t item_capacity,
             if (tensor_bytes) {
                 const auto start = Clock::now();
                 cv::Mat rgb(npu_height, npu_width, CV_8UC3, pixels + offset);
-                jelly::prepare_rgb(c.pixels, rgb);
+                jelly::prepare_rgb(c.pixels, rgb, result.scale_cap);
                 *prepare_ms += millis(start, Clock::now());
             } else {
                 std::memcpy(pixels+offset,c.pixels.ptr<uint8_t>(0),bytes);

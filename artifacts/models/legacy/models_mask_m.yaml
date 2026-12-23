@@ -1,6 +1,6 @@
-torch: /home/ubuntu/JellyCamPython/ml/models/model_18-12-2026_21-41-20.pth
-onnx: onnx/model_18-12-2026_21-41-20.onnx
-rknn: output/model_18-12-2026_21-41-20.rknn
+torch: ../../../ml/models/model_18-12-2026_21-41-20.pth
+onnx: ../../../onnx/model_18-12-2026_21-41-20.onnx
+rknn: ../../../output/model_18-12-2026_21-41-20.rknn
 input_size:
 - 1
 - 3

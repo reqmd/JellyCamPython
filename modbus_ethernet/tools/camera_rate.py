@@ -82,11 +82,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--exposure-us", type=float, default=100, help="выдержка в мкс (по умолчанию 100)")
     parser.add_argument("--seconds", type=float, default=12, help="длительность каждого замера (по умолчанию 12 с)")
+    parser.add_argument("--rate", type=int, help="одна заданная частота считываний в секунду")
     parser.add_argument("--lines", nargs="+", type=int, default=[2, 8, 2], metavar="N",
-                        help="размеры порций в считываниях при 4000 считываний/с (по умолчанию 2 8 2)")
+                        help="размеры порций в считываниях при выбранной частоте (по умолчанию 2 8 2)")
     args = parser.parse_args()
     if not all(math.isfinite(v) and v > 0 for v in (args.exposure_us, args.seconds)):
         parser.error("выдержка и длительность должны быть конечными положительными числами")
+    if args.rate is not None and not 1 <= args.rate <= 100000:
+        parser.error("частота вне диапазона 1..100000")
     if args.seconds < 1:
         parser.error("длительность каждого замера должна быть от 1 секунды")
     if not all(1 <= lines <= 65535 for lines in args.lines):
@@ -100,7 +103,8 @@ def main():
         cam._initialize_sdk(sdk)
         lc._check_sdk("KSJ_CaptureSetTimeOut", sdk.KSJ_CaptureSetTimeOut(lc.IDX, 1000))
         print("Замер выдачи KSJ_CaptureRgbData в заранее выделенный буфер. Успешный захват: код 0.")
-        cases = [(2000, 2)] + [(4000, lines) for lines in args.lines]
+        cases = ([(args.rate, lines) for lines in args.lines] if args.rate is not None
+                 else [(2000, 2)] + [(4000, lines) for lines in args.lines])
         measured = 0
         for number, (rate, scans_per_piece) in enumerate(cases, 1):
             print(f"\n[{number}/{len(cases)}] задано {rate} считываний/с, LINES={scans_per_piece}, "

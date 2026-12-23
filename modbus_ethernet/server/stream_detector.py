@@ -648,6 +648,7 @@ def make_stream_detector(base, cfg):
                 else:
                     metadata_start_ns = perf_counter_ns()
                     found = []
+                    post_areas = profile.pop('post_areas', None)
                     for a, b, r0, r1, area, image, *center in items:
                         t_front, lag = timings[r0-lo]
                         t_last, _ = timings[r1-1-lo]
@@ -659,6 +660,8 @@ def make_stream_detector(base, cfg):
                                    track_row1=track.last+1,
                                    camera_rows_per_sec=camera_rows_per_sec)
                         obj[image_key] = image
+                        if post_areas is not None:
+                            obj['post_area'] = post_areas[len(found)]
                         if center_timing:
                             set_center_time(obj, center[0], row_time)
                         found.append(obj)

@@ -1,0 +1,544 @@
+diff --git a/ml/GRAIN_QUALITY.md b/ml/GRAIN_QUALITY.md
+new file mode 100644
+index 0000000..c0a3edc
+--- /dev/null
++++ b/ml/GRAIN_QUALITY.md
+@@ -0,0 +1,84 @@
++# Проверка вырезок и порога на pad48
++
++Дополнение к develop ef45274 после JellyCam-ef45274.patch. Повторно первый патч не применяй. В этой версии нет изменений C++ и рабочего config.json. Сборка библиотек от предыдущего патча остаётся. Обнови код на ПК обучения и на Orange Pi, затем перезапусти сервер.
++
++## Установка
++
++Из корня проекта выполни проверку, затем примени дополнение, если проверка прошла без ошибок. Для примера файл лежит в домашней папке.
++
++```bash
++cd ~/JellyCamPython
++git -c core.whitespace=cr-at-eol apply --check ~/JellyCam-quality-22.patch
++git -c core.whitespace=cr-at-eol apply ~/JellyCam-quality-22.patch
++(cd modbus_ethernet && python3 -m tools.test_detail)
++```
++
++## 1. Проверь темп строк
++
++На плате с остановленным сервером и без подачи зерна запусти измерение выдачи SDK. Выдержка задаётся в микросекундах, rate — в считываниях в секунду, lines — число считываний в порции. Старые параметры утилиты без --rate сохранены.
++
++```bash
++cd ~/JellyCamPython/modbus_ethernet
++for us in 120 100 90 120; do
++  python3 -m tools.camera_rate --rate 5000 --lines 4 --exposure-us "$us" --seconds 10
++done
++```
++
++При 2048×8 целевой интервал 0,8 мс, 1250 порций/с. В записи от 22 декабря фактически около 625 порций/с. Убедись по выводу, что формат и настройки приняты. Сопоставь P50, P95, коды захвата и полученные строки/с. Если на 90 мкс скорость восстанавливается и снова падает при 120, есть основание проверить ограничение выдержки. Если при 120 в отдельном замере достигается целевой темп, сравни с захватом при работающем сервере. Тест не меняет исходники и config.json. После теста сервер заново устанавливает параметры камеры. Не переноси новую выдержку в работу до повторной проверки яркости, длины зерна по Y и времени отбоя.
++
++## 2. Проверь порог на свежей партии
++
++Сохрани текущие оптику, модель и обработку. В существующем разделе sorting замени соответствующие поля. Если есть modbus_ethernet/config.yaml, у него приоритет над config.json. Пример для JSON, без дублирования ключей.
++
++```json
++{
++  "model_config": "../artifacts/models/pad48/pad48.yaml",
++  "reject_classes": ["0"],
++  "class0_threshold": 0.85,
++  "min_confidence": 0.0,
++  "crop_quality": {"mode": "report", "min_area": 100},
++  "save_dir": ""
++}
++```
++
++Проверь logging.log_objects=true. При старте должны появиться CropQuality(mode='report', min_area=100) и detail=off. В строках объектов появятся area, post_area, w, h и p0. post_area считается до масштабирования по ненулевым пикселям итоговой вырезки. Режим report ничего не отбрасывает. Для нейтральной диагностики можно оставить class0_threshold равным null и пересчитать другие пороги из p0. Для партии с фактическим изменением порога используй 0.85. Если важнее сохранить ячмень, отдельно проверь 0.90. Прогони чистые партии с паузой, запиши реальное количество зёрен на входе и в обоих выходах.
++
++## 3. Сравни коррекцию без переобучения
++
++Для сбора PNG укажи по очереди sorting.save_dir равным runs/barley_B и runs/wheat_B. Каталоги должны быть новыми, чистыми и содержать только вырезки одной культуры каждый. Между заменами настроек перезапускай сервер. При записи PNG быстрый cut_prepare_npu отключается. Для контроля задержек потом верни пустую строку в save_dir и перезапусти сервер.
++
++На плате с остановленным сервером сравни одинаковые вырезки и веса.
++
++```bash
++cd ~/JellyCamPython
++for mode in off mild; do
++  python3 ml/test.py --config pad48.yaml --backend cpp --samples 0 \
++    --barley modbus_ethernet/runs/barley_B --wheat modbus_ethernet/runs/wheat_B \
++    --detail "$mode" --min-area 100 \
++    --csv "modbus_ethernet/runs/pad48_B_${mode}.csv" \
++    --grid "modbus_ethernet/runs/pad48_B_${mode}.png"
++done
++```
++
++Оба запуска берут те же PNG и одинаковый порядок. Сравни таблицы при одинаковом пороге и сетки предпросмотра первых 60 входов. Сравнение по хешам между off и mild здесь неприменимо, так как входы намеренно меняются. В CSV original — предсказание argmax в выбранном режиме, original_p0 — оценка класса 0. Для пары CSV сопоставляй строки по file. --min-area в тесте моделирует отсев с сохранением всех вырезок в знаменателе. Статистика ошибок до и после границы площади выводится отдельно.
++
++В режиме mild после вписывания в окно, перед Lab и нормализацией, усиливается локальный контраст яркости внутри зерна. Используются только полные окна 3×3 без чёрного фона. Одинаковая поправка по R, G, B ограничена 12 уровнями и диапазоном каналов. Геометрия, граница и нулевой фон сохраняются. Исходные PNG остаются без этой коррекции. Повышение резкости может усилить шум и не восстанавливает недостающие строки. Включение непосредственно на сортировке задаёт поле detail_mode в YAML модели. У старых моделей по умолчанию off. При работе с быстрым C++ входом коррекция применяется один раз в Python перед NPU. Сравни время Подг, ИТОГ P95/P99 и просрочки. Для рабочего применения предпочтительно проверить модель, обученную с той же обработкой.
++
++## 4. Фильтрация и обучение
++
++Для первого запуска с фильтрацией без изменения резкости на ПК обучения выполни команды из корня проекта.
++
++```bash
++python3 ml/train.py --width 48 --height 48 --color-space rgb --resize-mode pad --epochs 50 --min-area 100 --detail off --config-out pad48_a100.yaml
++python3 ml/convert.py --config pad48_a100.yaml
++```
++
++Для проверки mild замени off на mild и оба имени на pad48_a100_mild.yaml. Используй один и тот же исходный датасет. Скрипт исключает из train и INT8 объекты с площадью строго меньше 100. Класс с нулём оставшихся примеров останавливает обучение. Проверка модели по-прежнему идёт на полной выборке. Исходные файлы не удаляются. Параметры сохраняются в YAML как train_min_area и detail_mode. Старые модели и вызовы обучения без новых параметров сохраняют прежнее поведение.
++
++После переноса YAML и RKNN на плату укажи правильный sorting.model_config, например ../artifacts/models/pad48_a100/pad48_a100.yaml. Для реального отсева в sorting укажи поле ниже.
++
++```json
++"crop_quality": {"mode": "skip", "min_area": 100}
++```
++
++Порог сервера остаётся явным. Сервер предупредит о несовпадении с ненулевым train_min_area. При skip маленькие объекты проходят без решения NPU и без команды клапанам. Они не сохраняются в папке PNG. Проверь, сколько настоящей пшеницы потеряешь по сравнению с report. Не подменяй этим параметром MIN_AREA детектора. Для отката верни старый YAML, class0_threshold=null, min_confidence=0.0 и crop_quality.mode=off.
+diff --git a/ml/convert.py b/ml/convert.py
+index 3a103fa..b49d40a 100644
+--- a/ml/convert.py
++++ b/ml/convert.py
+@@ -7,6 +7,8 @@ import yaml
+ from rknn.api import RKNN
+ 
+ from data_paths import dataset_dir
++from modbus_ethernet.server.grain_input import foreground_area
++from modbus_ethernet.server.model_input import detail_mode, enhance_rgb, train_area
+ from modbus_ethernet.server.model_paths import ROOT, MODELS, find_config, model_file
+ from modbus_ethernet.server.model_input import encode_model_color, model_color_space, ResizeSpec, resize_pad
+ 
+@@ -52,23 +54,30 @@ def make_calib_list(image_root: str,
+     paths.sort()
+     random.seed(42)
+     random.shuffle(paths)
+-    paths = paths[:limit]
++    if limit < 1:
++        raise ValueError('limit должно быть положительным')
++    minimum = train_area(cfg.get('train_min_area', 0))
++    detail = detail_mode(cfg.get('detail_mode', 'off'))
++    print(f'INT8: площадь >= {minimum}, detail={detail}')
+ 
+     os.makedirs(calib_dir, exist_ok=True)
+     out_paths = []
+-    for i, src in enumerate(paths):
++    for src in paths:
++        i = len(out_paths)
++        if i >= limit:
++            break
+         image = cv2.imread(src, flags=cv2.IMREAD_COLOR)
+         if image is None:
+             print(f'пропущено (не читается): {src}')
+             continue
++        if minimum and foreground_area(image) < minimum:
++            continue
+         dst = os.path.abspath(os.path.join(calib_dir, f'{i:04d}.png'))
+         padded = resize_pad(image, width, height, spec=spec)
+-        if color_space == 'lab':
++        if color_space == 'lab' or detail != 'off':
+             rgb = cv2.cvtColor(padded, cv2.COLOR_BGR2RGB)
+-            lab = encode_model_color(rgb, color_space)
+-            # Store the three Lab bytes as PNG's R/G/B channels. The toolkit
+-            # reads them in that order with quant_img_RGB2BGR=False.
+-            padded = cv2.cvtColor(lab, cv2.COLOR_RGB2BGR)
++            encoded = encode_model_color(enhance_rgb(rgb, detail), color_space)
++            padded = cv2.cvtColor(encoded, cv2.COLOR_RGB2BGR)
+         if not cv2.imwrite(dst, padded):
+             raise IOError(f'не записан калибровочный файл {dst}')
+         out_paths.append(dst)
+diff --git a/ml/test.py b/ml/test.py
+index 12f0d08..54f1323 100644
+--- a/ml/test.py
++++ b/ml/test.py
+@@ -18,6 +18,7 @@ from modbus_ethernet.server.model_input import encode_model_color, model_color_s
+ 
+ from modbus_ethernet.server.model_paths import find_config, model_file
+ from modbus_ethernet.server.grain_input import foreground_area
++from modbus_ethernet.server.model_input import detail_mode, enhance_rgb, train_area
+ from modbus_ethernet.tools.grain_report import sweep
+ 
+ # ---------------------------------------------------------------- настройки
+@@ -29,7 +30,7 @@ WARMUP = 10
+ 
+ 
+ def preprocess(path: str, width: int, height: int | None = None, color_space='rgb',
+-               spec=ResizeSpec(), *, with_area=False, prepare=None):
++               spec=ResizeSpec(), *, with_area=False, prepare=None, detail='off'):
+     """Файл -> (вход NPU [1,H,W,3] uint8 RGB/Lab, картинка BGR для превью).
+ 
+     В NPU идёт uint8 БЕЗ деления на 255: нормализацию выполняет сам NPU
+@@ -47,7 +48,8 @@ def preprocess(path: str, width: int, height: int | None = None, color_space='rg
+             diff = int(np.abs(native.astype(np.int16) - rgb).max())
+             raise RuntimeError(f'Вход Python и C++ отличается до {diff} уровней: {path}')
+         rgb = native
+-    result = np.expand_dims(encode_model_color(rgb, color_space), 0), padded
++    rgb = enhance_rgb(rgb, detail)
++    result = np.expand_dims(encode_model_color(rgb, color_space), 0), rgb[:, :, ::-1].copy()
+     return (*result, foreground_area(bgr)) if with_area else result
+ 
+ 
+@@ -141,7 +143,8 @@ def main():
+     parser.add_argument('--config', required=True)
+     parser.add_argument('--backend', choices=('lite', 'cpp', 'onnx'), default='lite')
+     parser.add_argument('--csv', type=Path)
+-    parser.add_argument('--min-area', type=int, default=100)
++    parser.add_argument('--detail', choices=('off', 'mild'), help='A/B на тех же весах, только для теста')
++    parser.add_argument('--min-area', type=int, default=None)
+     parser.add_argument('--min-confidence', type=float, default=0.0)
+     parser.add_argument('--wheat', type=Path)
+     parser.add_argument('--barley', type=Path)
+@@ -155,7 +158,7 @@ def main():
+         parser.error('используйте --test-dir либо две чистые партии')
+     if bool(args.wheat) != bool(args.barley):
+         parser.error('нужны одновременно --wheat и --barley')
+-    if args.samples < 0 or args.min_area < 1 or not 0 <= args.min_confidence <= 1:
++    if args.samples < 0 or (args.min_area is not None and args.min_area < 1) or not 0 <= args.min_confidence <= 1:
+         parser.error('проверьте --samples, --min-area, --min-confidence')
+     if args.csv and args.csv.exists():
+         parser.error(f'CSV уже существует: {args.csv}')
+@@ -166,6 +169,10 @@ def main():
+     color_space = model_color_space(cfg.get('color_space', 'rgb'))
+     classes = list(map(str, cfg['classes']))
+     spec = ResizeSpec.from_config(cfg)
++    trained_detail = detail_mode(cfg.get('detail_mode', 'off'))
++    detail = args.detail or trained_detail
++    minimum = args.min_area or train_area(cfg.get('train_min_area', 0)) or 100
++    print(f'detail в YAML={trained_detail}, тест={detail}, проверка площади >= {minimum}')
+     model_path = str(model_file(args.config, cfg['onnx' if args.backend == 'onnx' else 'rknn']))
+ 
+     if not os.path.isfile(model_path):
+@@ -182,7 +189,7 @@ def main():
+         print(f'классы: {classes}   вход: {width}x{height} {color_space.upper()}')
+         print(f'картинок: {len(samples)}\n')
+ 
+-        warm_input, _ = preprocess(samples[0][0], width, height, color_space, spec)
++        warm_input, _ = preprocess(samples[0][0], width, height, color_space, spec, detail=detail)
+         for _ in range(WARMUP):
+             infer(warm_input)
+ 
+@@ -193,7 +200,7 @@ def main():
+         rows = []
+         for path, true_class in samples:
+             t0 = time.perf_counter_ns()
+-            npu_input, preview, area = preprocess(path, width, height, color_space, spec, with_area=True, prepare=prepare)
++            npu_input, preview, area = preprocess(path, width, height, color_space, spec, with_area=True, prepare=prepare, detail=detail)
+             t1 = time.perf_counter_ns()
+             out = infer(npu_input)
+             t2 = time.perf_counter_ns()
+@@ -218,7 +225,7 @@ def main():
+ 
+             rows.append(dict(file=path, truth=true_class, original=pred_class,
+                              original_p0=float(probs[classes.index('0')]) if '0' in classes else '',
+-                             area=area, config=str(args.config), model=model_path, backend=args.backend,
++                             area=area, detail=detail, config=str(args.config), model=model_path, backend=args.backend,
+                              tensor=hashlib.sha256(npu_input.tobytes()).hexdigest(),
+                              shape='x'.join(map(str, npu_input.shape))))
+             if args.grid and len(previews) < 60:
+@@ -242,7 +249,13 @@ def main():
+                 writer.writerows(rows)
+             print(f'CSV: {args.csv}')
+         if sorted(classes) == ['0', '1']:
+-            sweep(rows, args.min_area, args.min_confidence)
++            for truth in ('0', '1'):
++                for tiny in (True, False):
++                    part = [r for r in rows if r['truth'] == truth and (r['area'] < minimum) == tiny]
++                    errors = sum(r['original'] != truth for r in part)
++                    print(f"Класс {truth}, площадь {'<' if tiny else '>='} {minimum}: "
++                          f"ошибок {errors} из {len(part)}")
++            sweep(rows, minimum, args.min_confidence)
+ 
+         print(f'\n--- время ({args.backend}, включая чтение PNG и контроль входа) ---')
+         stats('препроцессинг', pre_us)
+diff --git a/ml/train.py b/ml/train.py
+index a215189..1487148 100644
+--- a/ml/train.py
++++ b/ml/train.py
+@@ -17,6 +17,8 @@ from torchvision import transforms
+ from data_paths import dataset_dir
+ from modbus_ethernet.server.model_input import encode_model_color, model_color_space, ResizeSpec, resize_pad
+ from modbus_ethernet.server.model_paths import output_config
++from modbus_ethernet.server.model_input import enhance_rgb, train_area
++from modbus_ethernet.server.grain_input import foreground_area
+ from tiny_cnn import tiny_cnn_m
+ 
+ SEED = 42
+@@ -57,7 +59,7 @@ class ResizePad:
+ 
+ 
+ class LabeledDataset(Dataset):
+-    def __init__(self, root, transform=None, return_path=False):
++    def __init__(self, root, transform=None, return_path=False, min_area=0):
+         self.root = root
+         self.transform = transform
+         self.return_path = return_path
+@@ -69,10 +71,24 @@ class LabeledDataset(Dataset):
+         self.samples = []
+         for class_name in self.classes:
+             class_root = os.path.join(root, class_name)
++            kept = skipped = 0
+             for image_name in sorted(os.listdir(class_root)):
+-                self.samples.append(
+-                    (os.path.join(class_root, image_name), self.class_to_idx[class_name])
+-                )
++                path = os.path.join(class_root, image_name)
++                if os.path.splitext(path)[1].lower() not in ('.png', '.bmp', '.jpg', '.jpeg'):
++                    continue
++                if min_area:
++                    crop = cv2.imread(path, flags=cv2.IMREAD_COLOR)
++                    if crop is None:
++                        raise RuntimeError(f'не читается: {path}')
++                    if foreground_area(crop) < min_area:
++                        skipped += 1
++                        continue
++                kept += 1
++                self.samples.append((path, self.class_to_idx[class_name]))
++            if min_area:
++                print(f'{class_name}: оставлено {kept}, площадь < {min_area} у {skipped}')
++            if not kept:
++                raise ValueError(f'Пустой класс после отбора: {class_root}')
+ 
+         if not self.samples:
+             raise RuntimeError(f'не найдено изображений в {root}')
+@@ -97,7 +113,7 @@ class LabeledDataset(Dataset):
+         return image, label
+ 
+ 
+-def return_transforms(width: int, height: int | None = None, color_space='rgb', spec=ResizeSpec()):
++def return_transforms(width: int, height: int | None = None, color_space='rgb', spec=ResizeSpec(), detail='off'):
+     """У train/val и RKNN одинаковые размеры, fill и нормализация.
+ 
+     Для 32x32 старый порядок аугментаций оставлен без изменений.
+@@ -122,6 +138,10 @@ def return_transforms(width: int, height: int | None = None, color_space='rgb',
+             transforms.ToTensor(),
+         ]
+     val_ops = [transforms.ToPILImage(), ResizePad(width, height, spec=spec), transforms.ToTensor()]
++    if detail != 'off':
++        detail_op = transforms.Lambda(lambda img: enhance_rgb(np.asarray(img), detail))
++        train_ops.insert(-1, detail_op)
++        val_ops.insert(-1, detail_op)
+     if model_color_space(color_space) == 'lab':
+         # Convert after geometry, including the black padding, just as on the NPU path.
+         lab = transforms.Lambda(lambda img: encode_model_color(np.asarray(img), 'lab'))
+@@ -150,6 +170,9 @@ def main():
+     parser.add_argument('--color-space', choices=('rgb', 'lab'), default='rgb')
+     parser.add_argument('--resize-mode', choices=('fit', 'pad', 'fixed_scale'), default='fit')
+     parser.add_argument('--fixed-scale', type=float, default=1.0)
++    parser.add_argument('--min-area', type=int, default=0,
++                        help='площадь вырезки до масштабирования, только train и INT8')
++    parser.add_argument('--detail', choices=('off', 'mild'), default='off')
+     parser.add_argument('--epochs', type=int, default=20)
+     parser.add_argument('--weights', default=None,
+                         help='существующий .pth: инициализация обучения или экспорт')
+@@ -166,6 +189,7 @@ def main():
+ 
+     train_data_path = dataset_dir("train")
+     val_data_path = dataset_dir("test")
++    train_area(args.min_area)
+     spec = ResizeSpec(args.resize_mode, args.fixed_scale)
+     stamp = datetime.datetime.now().strftime('%Y%m%d_%H%M%S_%f')
+     batch_size = 8
+@@ -179,8 +203,8 @@ def main():
+     print(f'Модель: {config_out} | {spec}')
+ 
+     # Список классов обязателен также при экспорте готовых весов.
+-    train_transform, val_transform = return_transforms(width, height, args.color_space, spec)
+-    train_dataset = LabeledDataset(train_data_path, transform=train_transform)
++    train_transform, val_transform = return_transforms(width, height, args.color_space, spec, args.detail)
++    train_dataset = LabeledDataset(train_data_path, transform=train_transform, min_area=args.min_area)
+     print(f'классы: {train_dataset.class_to_idx}')
+     device = 'cuda' if torch.cuda.is_available() and not args.export_only else 'cpu'
+     model = tiny_cnn_m(num_classes=len(train_dataset.classes)).to(device)
+@@ -251,6 +275,8 @@ def main():
+         'torch': torch_path.name,
+         'onnx': onnx_path.name,
+         'rknn': rknn_path.name,
++        'detail_mode': args.detail,
++        'train_min_area': args.min_area,
+         'resize_mode': spec.mode,
+         'fixed_scale': spec.scale,
+         'input_size': [1, 3, height, width],
+diff --git a/modbus_ethernet/server/model_input.py b/modbus_ethernet/server/model_input.py
+index 90b9fc8..0a3c895 100644
+--- a/modbus_ethernet/server/model_input.py
++++ b/modbus_ethernet/server/model_input.py
+@@ -64,3 +64,43 @@ def resize_pad(image, width, height=None, fill=(0, 0, 0), *, spec=ResizeSpec()):
+     x, y = (width - nw) // 2, (height - nh) // 2
+     canvas[y:y+nh, x:x+nw] = pixels
+     return canvas
++
++
++def detail_mode(value):
++    if value not in ('off', 'mild'):
++        raise ValueError('detail_mode: off или mild')
++    return value
++
++
++def train_area(value):
++    if type(value) is not int or value < 0:
++        raise ValueError('train_min_area должно быть целым числом >= 0')
++    return value
++
++
++def enhance_rgb(rgb, mode='off'):
++    """Mild luminance sharpening of the interior only, on the final RGB canvas.
++
++    Only use complete 3x3 foreground neighbourhoods. Add the same bounded
++    increment to each channel. Preserve black padding and input buffer ownership.
++    """
++    if detail_mode(mode) == 'off' or min(rgb.shape[:2]) < 3:
++        return rgb
++    x = rgb.astype(np.int16)
++    y = (x[:, :, 0] + 2*x[:, :, 1] + x[:, :, 2] + 2) // 4
++    valid = (rgb[:, :, 0] | rgb[:, :, 1] | rgb[:, :, 2]) != 0
++    # Separable [1,2,1] blur. No padded or background pixel participates.
++    b = y[:, :-2] + 2*y[:, 1:-1] + y[:, 2:]
++    local = (b[:-2] + 2*b[1:-1] + b[2:] + 8) // 16
++    full = valid[:, :-2] & valid[:, 1:-1] & valid[:, 2:]
++    inside = full[:-2] & full[1:-1] & full[2:]
++    delta = y[1:-1, 1:-1] - local
++    # Suppress weak fluctuations and cap gain at 12 levels per channel.
++    delta = np.sign(delta) * np.clip((np.abs(delta) - 2) // 2, 0, 12)
++    center = x[1:-1, 1:-1]
++    low = -np.minimum(np.minimum(center[:, :, 0], center[:, :, 1]), center[:, :, 2])
++    high = 255 - np.maximum(np.maximum(center[:, :, 0], center[:, :, 1]), center[:, :, 2])
++    # Avoid turning a dark nonzero pixel into background.
++    delta = np.clip(delta, np.maximum(low, high - 254), high)
++    center += np.where(inside, delta, 0)[:, :, None]
++    return x.astype(np.uint8)
+diff --git a/modbus_ethernet/server/sorter.py b/modbus_ethernet/server/sorter.py
+index 0418238..e792099 100644
+--- a/modbus_ethernet/server/sorter.py
++++ b/modbus_ethernet/server/sorter.py
+@@ -52,6 +52,7 @@ from .gc_monitor import SessionGC, rss_mib
+ from . import diagnostic_capture as diag
+ from .grain_input import class0_rule, choose_class, CropQuality, foreground_area
+ from .model_paths import find_config, model_file
++from .model_input import detail_mode, enhance_rgb, train_area
+ from .model_input import encode_model_color, model_color_space, ResizeSpec, resize_pad
+ from .paths import RUNS_DIR, SERVER_DIR, STATE_DIR, existing_file
+ from .valve_config import (CONFIG, HERE, REGISTERS, VALVE_BASE,
+@@ -207,6 +208,8 @@ class Classifier:
+ 
+         # YAML: [N, C, H, W]. Раньше предполагался квадратный вход.
+         self.resize_spec = ResizeSpec.from_config(cfg)
++        self.detail_mode = detail_mode(cfg.get('detail_mode', 'off'))
++        self.train_min_area = train_area(cfg.get('train_min_area', 0))
+         self.color_space = model_color_space(cfg.get("color_space", "rgb"))
+         shape = cfg["input_size"]
+         if len(shape) != 4 or int(shape[1]) != 3:
+@@ -326,8 +329,9 @@ class Classifier:
+             padded = resize_pad(crop_bgr, self.width, self.height, spec=self.resize_spec)
+             rgb = cv2.cvtColor(padded, cv2.COLOR_BGR2RGB)
+             inp = np.expand_dims(rgb, 0)
+-        if self.color_space == 'lab':
+-            inp = encode_model_color(inp[0], self.color_space)[None]
++        if self.detail_mode != 'off' or self.color_space == 'lab':
++            rgb = enhance_rgb(inp[0], self.detail_mode)
++            inp = encode_model_color(rgb, self.color_space)[None]
+         before_rknn = time.perf_counter_ns()
+         cpu_before = time.thread_time_ns()
+         out = self.rknn.inference(inputs=[inp])
+@@ -337,7 +341,7 @@ class Classifier:
+         idx, confidence = choose_class(logits, self.class_rule)
+         end = time.perf_counter_ns()
+         prepare_ms = (before_rknn - start) / 1e6
+-        if npu_input is not None and self.color_space == 'rgb':
++        if npu_input is not None and self.color_space == 'rgb' and self.detail_mode == 'off':
+             prepare_ms = 0.0  # RGB preparation was timed in the cut worker.
+         return (self.classes[idx], confidence, {
+             'Подг': prepare_ms,
+@@ -846,6 +850,9 @@ def _start():
+     model = _classifier
+     if model is not None:
+         print(f"  YAML={model.config_path} | {model.resize_spec} | {QUALITY}")
++        print(f"  detail={model.detail_mode}, train_min_area={model.train_min_area}")
++        if model.train_min_area and (QUALITY.mode != 'skip' or QUALITY.min_area != model.train_min_area):
++            print('  Внимание: отбор по площади на сортировке отличается от train')
+         if (model.class_rule is not None and reject == ['0']
+                 and float(CFG['min_confidence']) > model.class_rule[1]):
+             print(f"  Для отбоя класса 0 нужен P(0) >= {CFG['min_confidence']} из-за min_confidence")
+@@ -1268,6 +1275,7 @@ def _decide(obj, received, session, model, core):
+                          f"ЦентрОтНач={(t_center - actual_front) * 1000:.2f} мс")
+             if post_area is not None:
+                 tail += f" | track={obj.get('track_id')} area={obj['area']} post_area={post_area} small={int(small)}"
++                tail += f" w={obj['x1']-obj['x0']} h={obj['row1']-obj['row0']}"
+                 if len(getattr(model, 'classes', ())) == 2 and '0' in model.classes:
+                     tail += f" p0={conf if name == '0' else 1.0-conf:.6f}"
+             job = obj.get('cut_job_id')
+diff --git a/modbus_ethernet/tools/camera_rate.py b/modbus_ethernet/tools/camera_rate.py
+index cc7bec5..03cfb9a 100644
+--- a/modbus_ethernet/tools/camera_rate.py
++++ b/modbus_ethernet/tools/camera_rate.py
+@@ -82,11 +82,14 @@ def main():
+     parser = argparse.ArgumentParser(description=__doc__)
+     parser.add_argument("--exposure-us", type=float, default=100, help="выдержка в мкс (по умолчанию 100)")
+     parser.add_argument("--seconds", type=float, default=12, help="длительность каждого замера (по умолчанию 12 с)")
++    parser.add_argument("--rate", type=int, help="одна заданная частота считываний в секунду")
+     parser.add_argument("--lines", nargs="+", type=int, default=[2, 8, 2], metavar="N",
+-                        help="размеры порций в считываниях при 4000 считываний/с (по умолчанию 2 8 2)")
++                        help="размеры порций в считываниях при выбранной частоте (по умолчанию 2 8 2)")
+     args = parser.parse_args()
+     if not all(math.isfinite(v) and v > 0 for v in (args.exposure_us, args.seconds)):
+         parser.error("выдержка и длительность должны быть конечными положительными числами")
++    if args.rate is not None and not 1 <= args.rate <= 100000:
++        parser.error("частота вне диапазона 1..100000")
+     if args.seconds < 1:
+         parser.error("длительность каждого замера должна быть от 1 секунды")
+     if not all(1 <= lines <= 65535 for lines in args.lines):
+@@ -100,7 +103,8 @@ def main():
+         cam._initialize_sdk(sdk)
+         lc._check_sdk("KSJ_CaptureSetTimeOut", sdk.KSJ_CaptureSetTimeOut(lc.IDX, 1000))
+         print("Замер выдачи KSJ_CaptureRgbData в заранее выделенный буфер. Успешный захват: код 0.")
+-        cases = [(2000, 2)] + [(4000, lines) for lines in args.lines]
++        cases = ([(args.rate, lines) for lines in args.lines] if args.rate is not None
++                 else [(2000, 2)] + [(4000, lines) for lines in args.lines])
+         measured = 0
+         for number, (rate, scans_per_piece) in enumerate(cases, 1):
+             print(f"\n[{number}/{len(cases)}] задано {rate} считываний/с, LINES={scans_per_piece}, "
+diff --git a/modbus_ethernet/tools/test_detail.py b/modbus_ethernet/tools/test_detail.py
+new file mode 100644
+index 0000000..0d4573d
+--- /dev/null
++++ b/modbus_ethernet/tools/test_detail.py
+@@ -0,0 +1,48 @@
++"""Run python3 -m tools.test_detail from modbus_ethernet, without camera or NPU."""
++import unittest
++
++import numpy as np
++
++from server.model_input import enhance_rgb, train_area
++
++
++class TestDetail(unittest.TestCase):
++    def test_defaults_and_limits(self):
++        a = np.ones((4, 4, 3), dtype=np.uint8)
++        self.assertIs(enhance_rgb(a), a)
++        for mode in ('auto', False, None):
++            with self.assertRaises(ValueError):
++                enhance_rgb(a, mode)
++        for v in (True, -1, 0.5, '100'):
++            with self.assertRaises(ValueError):
++                train_area(v)
++        self.assertEqual(train_area(100), 100)
++
++    def test_interior(self):
++        a = np.zeros((9, 11, 3), np.uint8)
++        a[1:-1, 1:-1] = [110, 80, 50]
++        a[4, 5] = [180, 150, 120]
++        original = a.copy()
++        b = enhance_rgb(a, 'mild')
++        np.testing.assert_array_equal(a, original)
++        np.testing.assert_array_equal(b[4, 5], [192, 162, 132])
++        np.testing.assert_array_equal(b[:2], original[:2])
++        np.testing.assert_array_equal(b[:, :2], original[:, :2])
++
++    def test_color_and_boundary(self):
++        a = np.random.default_rng(22).integers(0, 256, (48, 48, 3), dtype=np.uint8)
++        a[5, 5] = 0
++        a[11, 11] = [1, 1, 1]
++        a[12, 12] = [254, 255, 250]
++        b = enhance_rgb(a, 'mild')
++        self.assertEqual(b.dtype, np.uint8)
++        np.testing.assert_array_equal(a.any(axis=2), b.any(axis=2))
++        np.testing.assert_array_equal(b[4:7, 4:7], a[4:7, 4:7])
++        d = b.astype(np.int16) - a
++        self.assertLessEqual(int(np.abs(d).max()), 12)
++        np.testing.assert_array_equal(d[:, :, 0], d[:, :, 1])
++        np.testing.assert_array_equal(d[:, :, 0], d[:, :, 2])
++
++
++if __name__ == '__main__':
++    unittest.main(verbosity=2)

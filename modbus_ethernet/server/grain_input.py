@@ -82,3 +82,31 @@ def choose_class(logits, rule):
         idx = zero if e[zero] / total >= threshold else 1 - zero
     # min_confidence still checks the score of the selected class.
     return idx, float(e[idx] / total)
+
+
+@dataclass(frozen=True)
+class CropQuality:
+    mode: str = 'off'
+    min_area: int = 100
+
+    @classmethod
+    def parse(cls, options):
+        if not isinstance(options, dict) or set(options) - {'mode', 'min_area'}:
+            raise ValueError('sorting.crop_quality: ожидаются mode и min_area')
+        result = cls(**options)
+        if result.mode not in ('off', 'report', 'skip'):
+            raise ValueError('sorting.crop_quality.mode: off, report или skip')
+        if type(result.min_area) is not int or result.min_area < 1:
+            raise ValueError('sorting.crop_quality.min_area: целое число > 0')
+        return result
+
+    def check(self, area):
+        small = self.mode != 'off' and area < self.min_area
+        return small, small and self.mode == 'skip'
+
+
+def foreground_area(crop):
+    """Foreground pixels in the actual post-correction BGR crop, before resize."""
+    if crop is None or crop.ndim != 3 or crop.shape[2] != 3:
+        raise ValueError('Нужна вырезка BGR до масштабирования')
+    return int(np.count_nonzero(crop[:, :, 0] | crop[:, :, 1] | crop[:, :, 2]))

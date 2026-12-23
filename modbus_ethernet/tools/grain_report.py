@@ -48,6 +48,23 @@ def replay(path, mode, threshold):
     return groups
 
 
+def sweep(rows, min_area=100, min_confidence=0.0):
+    """Decision only, no timing, tracking or pneumatic effects. Keep denominators fixed."""
+    groups = [[r for r in rows if r['truth'] == k] for k in ('0', '1')]
+    print('Кандидаты на отбой класса 0 / все вырезки своей культуры')
+    print('Порог P(0)   Мин. площадь   Пшеница (0)           Ячмень (1)')
+    for threshold in (None, .70, .80, .82, .85, .88, .90, .925, .95):
+        for limit in (0, min_area):
+            cells = []
+            for group in groups:
+                count = sum(r['area'] >= limit and r['original_p0'] >= min_confidence
+                            and (r['original'] == '0' if threshold is None
+                                 else r['original_p0'] >= threshold) for r in group)
+                n = len(group)
+                cells.append(f'{count}/{n} ({count/n:.2%})' if n else '—')
+            print(f"{str(threshold or 'argmax'):<13}{limit:<15}{cells[0]:<22}{cells[1]}")
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--wheat', type=Path)

@@ -2401,7 +2401,7 @@ def set_object_sink(sink, npu_size=None):
     """
     Кому отдавать предметы во время сортировки: sink(предметы, у_края).
     None - не отдавать никому, детектор работает только на съёмку.
-    npu_size - (ширина, высота) для подготовки тензора при вырезании.
+    npu_size - (ширина, высота[, ограничение масштаба, считать площадь]) для входа NPU.
     """
     global _object_sink
     _object_sink = None if sink is None else (sink, npu_size)

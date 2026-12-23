@@ -61,6 +61,11 @@ class CppCut:
         self.export.restype = C.c_int
         self.export_npu = None
         if prepare_npu:
+            self.policy = getattr(self.lib, 'jelly_cut_input_policy', None)
+            if self.policy is None:
+                raise RuntimeError('Пересоберите make -C cpp libjelly_cut.so')
+            self.policy.argtypes = [C.c_void_p, C.c_double, C.POINTER(C.c_int), C.c_size_t]
+            self.policy.restype = C.c_int
             self.export_npu = getattr(self.lib, "jelly_cut_export_npu", None)
             if self.export_npu is None:
                 raise RuntimeError("для cut_prepare_npu пересоберите: "
@@ -112,10 +117,16 @@ class CppCut:
             # Views hold one NumPy-owned output buffer per snapshot.
             output_bytes = stats.output_bytes
             prepare_ms = None
+            areas = None
             if npu_size is not None:
-                width, height = npu_size
+                width, height = npu_size[:2]
+                cap, measure = npu_size[2:] if len(npu_size) > 2 else (0.0, False)
                 if not (self.export_npu and 1 <= width <= 4096 and 1 <= height <= 4096):
                     raise ValueError("C++ вырезание: неподдерживаемый вход NPU")
+                if measure:
+                    areas = (C.c_int * stats.count)()
+                if (cap or measure) and self.policy(handle, cap, areas, stats.count):
+                    raise RuntimeError('C++: ошибка настройки подготовки входа')
                 tensor_bytes = height * width * 3
                 output_bytes = tensor_bytes * stats.count
                 if output_bytes > 64 * 1024**2:
@@ -162,6 +173,8 @@ class CppCut:
                        "bridge_objects_ms":(end_ns-objects_start_ns)/1e6}
             if prepare_ms is not None:
                 profile["cut_prepare_ms"] = prepare_ms.value
+                if areas is not None:
+                    profile["post_areas"] = list(areas)
             return found, stats.at_edge, stats.invalid, profile
         finally:
             cleanup_ns = perf_counter_ns()

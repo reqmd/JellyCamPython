@@ -19,13 +19,13 @@ $(BUILD_DIR):
 $(BUILD_DIR)/libjelly_capture.so: ksj_capture.cpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -shared $< -o "$@"
 
-$(BUILD_DIR)/libjelly_cut.so: cut_bridge.cpp prepare_rgb.hpp | $(BUILD_DIR)
+$(BUILD_DIR)/libjelly_cut.so: cut_bridge.cpp prepare_rgb.hpp input_geometry.hpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $(OPENCV_CFLAGS) -shared $< $(OPENCV_LIBS) -o "$@"
 
 $(BUILD_DIR)/libjelly_detection.so: detection.cpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -shared $< -o "$@"
 
-$(BUILD_DIR)/libjelly_prepare.so: prepare_bridge.cpp prepare_rgb.hpp | $(BUILD_DIR)
+$(BUILD_DIR)/libjelly_prepare.so: prepare_bridge.cpp prepare_rgb.hpp input_geometry.hpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $(OPENCV_CFLAGS) -shared $< $(OPENCV_LIBS) -o "$@"
 
 $(BUILD_DIR)/libjelly_rknn.so: cpp_rknn_bridge.cpp rknn_api.h $(RKNN_RUNTIME) | $(BUILD_DIR)

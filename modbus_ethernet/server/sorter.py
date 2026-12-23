@@ -50,8 +50,10 @@ import numpy as np
 from . import valves
 from .gc_monitor import SessionGC, rss_mib
 from . import diagnostic_capture as diag
-from .grain_input import class0_rule, choose_class
-from .model_input import encode_model_color, model_color_space
+from .grain_input import class0_rule, choose_class, CropQuality, foreground_area
+from .model_paths import find_config, model_file
+from .model_input import detail_mode, enhance_rgb, train_area
+from .model_input import encode_model_color, model_color_space, ResizeSpec, resize_pad
 from .paths import RUNS_DIR, SERVER_DIR, STATE_DIR, existing_file
 from .valve_config import (CONFIG, HERE, REGISTERS, VALVE_BASE,
                           VALVE_COUNT_REG)
@@ -152,6 +154,7 @@ SORT_DEFAULTS = {
 
 CFG = dict(SORT_DEFAULTS)
 CFG.update(CONFIG.get("sorting") or {})
+QUALITY = CropQuality.parse(CFG.get("crop_quality", {}))
 if CFG["valve_timing"] not in ("front", "centroid"):
     raise ValueError("sorting.valve_timing: задайте front или centroid")
 CENTER_VALVE_TIMING = CFG["valve_timing"] == "centroid"
@@ -189,26 +192,6 @@ CFG["reject_classes"] = [str(c) for c in (CFG["reject_classes"] or [])]
 # Сеть
 # --------------------------------------------------------------------------
 
-def resize_pad(image: np.ndarray, width: int, height: int | None = None,
-               fill=(0, 0, 0)) -> np.ndarray:
-    """Сохранение пропорций, паддинг до width x height (BGR)."""
-    height = int(height if height is not None else width)
-    width = int(width)
-    if width <= 0 or height <= 0:
-        raise ValueError('ширина и высота входа должны быть положительными')
-    h, w = image.shape[:2]
-    if w <= 0 or h <= 0:
-        raise ValueError('пустое изображение')
-    scale = min(width / w, height / h)
-    new_w = min(width, max(1, round(w * scale)))
-    new_h = min(height, max(1, round(h * scale)))
-    resized = cv2.resize(image, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
-    canvas = np.full((height, width, 3), fill, dtype=np.uint8)
-    y0, x0 = (height - new_h) // 2, (width - new_w) // 2
-    canvas[y0:y0 + new_h, x0:x0 + new_w] = resized
-    return canvas
-
-
 class Classifier:
     """Модель .rknn на NPU. Создавать и вызывать из одного потока."""
 
@@ -218,15 +201,15 @@ class Classifier:
         except ImportError:
             raise RuntimeError("нет модуля PyYAML для чтения models.yaml: "
                                "python3 -m pip install pyyaml")
-        path = CFG["model_config"]
-        if not os.path.isabs(path):
-            path = os.path.normpath(os.path.join(HERE, path))
-        if not os.path.exists(path):
-            raise RuntimeError(f"нет файла {path}")
+        path = find_config(CFG["model_config"], HERE)
+        self.config_path = path
         with open(path, encoding="utf-8") as f:
             cfg = yaml.safe_load(f)
 
         # YAML: [N, C, H, W]. Раньше предполагался квадратный вход.
+        self.resize_spec = ResizeSpec.from_config(cfg)
+        self.detail_mode = detail_mode(cfg.get('detail_mode', 'off'))
+        self.train_min_area = train_area(cfg.get('train_min_area', 0))
         self.color_space = model_color_space(cfg.get("color_space", "rgb"))
         shape = cfg["input_size"]
         if len(shape) != 4 or int(shape[1]) != 3:
@@ -238,10 +221,7 @@ class Classifier:
         self.size = self.width  # обратная совместимость с внешними вызовами
         self.classes = [str(c) for c in cfg["classes"]]
         self.class_rule = class0_rule(self.classes, CFG["class0_threshold"])
-        model = cfg["rknn"]
-        if not os.path.isabs(model):
-            model = os.path.normpath(os.path.join(os.path.dirname(path),
-                                                  model))
+        model = str(model_file(path, cfg["rknn"]))
         if not os.path.exists(model):
             raise RuntimeError(f"нет модели {model}")
 
@@ -344,13 +324,14 @@ class Classifier:
                 raise ValueError("неверный RGB-тензор из C++ вырезания")
             inp = npu_input
         elif self.prepare_backend == 'cpp':
-            inp = self.cpp_prepare(crop_bgr, self.width, self.height)
+            inp = self.cpp_prepare(crop_bgr, self.width, self.height, self.resize_spec.cap)
         else:
-            padded = resize_pad(crop_bgr, self.width, self.height)
+            padded = resize_pad(crop_bgr, self.width, self.height, spec=self.resize_spec)
             rgb = cv2.cvtColor(padded, cv2.COLOR_BGR2RGB)
             inp = np.expand_dims(rgb, 0)
-        if self.color_space == 'lab':
-            inp = encode_model_color(inp[0], self.color_space)[None]
+        if self.detail_mode != 'off' or self.color_space == 'lab':
+            rgb = enhance_rgb(inp[0], self.detail_mode)
+            inp = encode_model_color(rgb, self.color_space)[None]
         before_rknn = time.perf_counter_ns()
         cpu_before = time.thread_time_ns()
         out = self.rknn.inference(inputs=[inp])
@@ -360,7 +341,7 @@ class Classifier:
         idx, confidence = choose_class(logits, self.class_rule)
         end = time.perf_counter_ns()
         prepare_ms = (before_rknn - start) / 1e6
-        if npu_input is not None and self.color_space == 'rgb':
+        if npu_input is not None and self.color_space == 'rgb' and self.detail_mode == 'off':
             prepare_ms = 0.0  # RGB preparation was timed in the cut worker.
         return (self.classes[idx], confidence, {
             'Подг': prepare_ms,
@@ -526,6 +507,10 @@ class _Stats:
         self.npu_peak = 0
         self.npu_bundle_peak = 0
         self.npu_prepared_in_cut = 0
+        self.post_small = 0
+        self.post_skipped = 0
+        self.post_small_class = {}
+        self.post_small_queued = 0
         self.by_class = {}
         self.rejected = 0       # поставлены в очередь клапанов (не факт отбивания)
         self.low_conf = 0
@@ -603,6 +588,11 @@ class _Stats:
             else:
                 lines.append(f"  {name:<14} {'—':>8} {'—':>8} {'—':>8} {'—':>8}")
         lines.append(f"  SPI: успешных кадров={self.fired} | ошибок={self.spi_errors}")
+        if QUALITY.mode != 'off':
+            lines.append(f"  После маски: площадь < {QUALITY.min_area} пикс. у {self.post_small} | "
+                         f"пропущено без NPU={self.post_skipped} "
+                         f"малые по классам={self.post_small_class} "
+                         f"малые в очереди клапанов={self.post_small_queued}")
         if self.npu_prepared_in_cut:
             lines.append(f"  Вход NPU из вырезания={self.npu_prepared_in_cut}/{self.seen}")
         if CENTER_VALVE_TIMING:
@@ -858,6 +848,14 @@ def _start():
           f"полоса снимка={'ON' if line_camera.STREAM_SNAPSHOT_BAND else 'OFF'} "
           f"индекс TRACK={'ON' if line_camera.STREAM_TRACK_INDEX else 'OFF'}")
     model = _classifier
+    if model is not None:
+        print(f"  YAML={model.config_path} | {model.resize_spec} | {QUALITY}")
+        print(f"  detail={model.detail_mode}, train_min_area={model.train_min_area}")
+        if model.train_min_area and (QUALITY.mode != 'skip' or QUALITY.min_area != model.train_min_area):
+            print('  Внимание: отбор по площади на сортировке отличается от train')
+        if (model.class_rule is not None and reject == ['0']
+                and float(CFG['min_confidence']) > model.class_rule[1]):
+            print(f"  Для отбоя класса 0 нужен P(0) >= {CFG['min_confidence']} из-за min_confidence")
     print(f"  Модель: {f'{model.width}x{model.height} {model.color_space.upper()} | классы={model.classes}' if model is not None else 'не готова'} "
           f"| отбиваем={reject}")
     print(f"  Клапаны: {len(zones)} | задержка={_delay_ms:.2f} мс | импульс={_duration_ms:.2f} мс "
@@ -895,7 +893,7 @@ def _start():
                 and line_camera.CUT_BACKEND == "cpp" and model is not None
                 and model.prepare_backend == "cpp"
                 and not CFG["save_dir"] and diag.current() is None):
-            npu_size = (model.width, model.height)
+            npu_size = (model.width, model.height, model.resize_spec.cap, QUALITY.mode != 'off')
             print(f"  CUT_PREPARE_NPU=ON | RGB {model.width}x{model.height}")
         else:
             print("  CUT_PREPARE_NPU=OFF | нужен STREAM async, cut=cpp, "
@@ -1076,6 +1074,21 @@ def _decide(obj, received, session, model, core):
             return
     npu_input = obj.get("npu_input")
     crop = obj["crop"] if npu_input is None else None
+    post_area, small = None, False
+    if QUALITY.mode != 'off':
+        post_area = obj['post_area'] if npu_input is not None else foreground_area(crop)
+        small, skip = QUALITY.check(post_area)
+        if skip:
+            with _lock:
+                if not _active or session != _session:
+                    return
+                _count('seen')
+                _count('post_small')
+                _count('post_skipped')
+                if LOG_OBJECTS:
+                    print(f"  МАЛЫЙ #{_total.seen:04d} track={obj.get('track_id')} "
+                          f"area={obj['area']} post_area={post_area} без NPU и клапанов")
+            return
     nn_start_mono_ns = time.monotonic_ns()
     t_nn = time.monotonic()
     if npu_input is not None:
@@ -1198,12 +1211,19 @@ def _decide(obj, received, session, model, core):
                 status = f"OK +{wait:.2f}"
         if actual_front is None and not CENTER_VALVE_TIMING:
             status += " [нет метки камеры; срок от очереди]"
+        if small:
+            _count('post_small')
+            for stats in (_stats, _total):
+                counts = stats.post_small_class
+                counts[name] = counts.get(name, 0) + 1
+            if event_id is not None:
+                _count('post_small_queued')
         rec = diag.current()
         if rec is not None and rec.session == session:
             try:
                 rec.decision(obj.get('_diag_entry'), dict(number=number, track_id=obj.get('track_id'),
                     x0=obj['x0'], x1=obj['x1'], row0=obj['row0'], row1=obj['row1'], area=obj['area'],
-                    cls=str(name), confidence=float(conf), parts=parts, latency_ms=lat,
+                    cls=str(name), confidence=float(conf), post_area=post_area, parts=parts, latency_ms=lat,
                     status=status, valves=list(hit), event_id=event_id, due=due, decision=now,
                     center_row=obj.get("center_row"), t_center=t_center, budget_over=budget_over))
             except Exception as e:
@@ -1253,6 +1273,11 @@ def _decide(obj, received, session, model, core):
             if CENTER_VALVE_TIMING and t_center is not None and actual_front is not None:
                 tail += (f" | ЦентрY={obj['center_row']:.2f} "
                          f"ЦентрОтНач={(t_center - actual_front) * 1000:.2f} мс")
+            if post_area is not None:
+                tail += f" | track={obj.get('track_id')} area={obj['area']} post_area={post_area} small={int(small)}"
+                tail += f" w={obj['x1']-obj['x0']} h={obj['row1']-obj['row0']}"
+                if len(getattr(model, 'classes', ())) == 2 and '0' in model.classes:
+                    tail += f" p0={conf if name == '0' else 1.0-conf:.6f}"
             job = obj.get('cut_job_id')
             job_label = (f" | Зад={job}/{obj.get('cut_component_id', 1)}"
                          if job is not None else "")
